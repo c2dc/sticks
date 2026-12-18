@@ -36,7 +36,7 @@ importing this module opens no socket, spawns no subprocess, and touches no
 database. When a collaborator is not injected it is resolved from the default
 lazy factories/wrappers on first use; the agent still degrades to a deterministic
 selection when no LLM/RAG is available, so it remains usable (and testable)
-without a live SEPINF endpoint.
+without a live LLM server endpoint.
 """
 
 from __future__ import annotations
@@ -50,6 +50,7 @@ from app.models.enums import AgentPhase, TranslationSource
 from app.services.environment.operationalizer import ProducedOperationalization
 
 if TYPE_CHECKING:  # pragma: no cover - typing only, no runtime import
+    from app.services.ai.address_placeholders import PlaceholderTable
     from app.services.ai.memory import ExperienceMemory
     from app.services.ai.state import AgentState
     from app.services.emulation.views import OperationalizationOutput
@@ -62,6 +63,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only, no runtime import
         Objection,
         TechniqueEnvironmentRequirements,
     )
+    from app.services.environment.target_plan import TargetPlan
     from app.services.flow.flow_view import FlowView
 
 __all__ = ["AiOperationalizer"]
@@ -85,13 +87,10 @@ NEGOTIATION_MAX_ROUNDS_ENV_VAR = "OPERATIONALIZATION_NEGOTIATION_MAX_ROUNDS"
 #: First port tried when an objection forces a port change; later ports count up.
 _FALLBACK_PORT_START = 18000
 
-# Executor platform tokens that do not belong to the Lab's container-first
-# Linux target — same token set used by the image resolver's OS derivation
-# (``app.services.environment.image_resolver._WINDOWS_PLATFORM_TOKENS``) so the
-# two heuristics agree on what counts as "non-Linux".
-_NON_LINUX_PLATFORM_TOKENS = frozenset(
-    {"windows", "win", "win32", "win64", "powershell", "psh", "cmd"}
-)
+#: Commands the agent creates when no Atomic candidate fits the Linux target.
+_CREATE_EXECUTORS = frozenset({"sh", "bash"})
+_CREATED_PLATFORM = "linux"
+_CREATED_SOURCE = "agent_generated"
 
 
 def _has_leftover_tokens(command: str) -> bool:
@@ -123,25 +122,97 @@ def negotiation_max_rounds() -> int:
     return read_env_int(NEGOTIATION_MAX_ROUNDS_ENV_VAR, DEFAULT_NEGOTIATION_MAX_ROUNDS)
 
 
-def _truncate_pool_for_prompt(pool: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Cap ``pool`` to the most promising candidates before prompt/selection (design D15).
+def select_candidates(
+    pool: list[dict[str, Any]], platform: str | None, limit: int | None = None
+) -> list[dict[str, Any]]:
+    """Candidate selector: filter by platform, order by ``command_ref``, cap (design D2).
 
-    Orders candidates with Linux/sh/bash executors first — the Lab is
-    container-first, so those are the ones most likely to be executable — and
-    keeps the pool's relative order within each group (stable sort), then
-    truncates to :func:`max_commands_per_technique`. A configured limit of ``0``
-    (or a pool already within the limit) returns the pool unchanged.
+    Keeps the pool entries whose executor platform equals ``platform`` (any entry
+    when ``platform`` is ``None``), orders them by ``command_ref`` ascending
+    (entries without a ``command_ref`` go last, keeping their relative order),
+    and keeps the first ``limit`` entries. ``limit=None`` reads
+    :func:`max_commands_per_technique`; ``0`` disables the cap. Pure and
+    deterministic: the same pool gives the same candidates in the same order.
     """
-    limit = max_commands_per_technique()
-    if limit <= 0 or len(pool) <= limit:
-        return pool
+    wanted = (platform or "").strip().lower()
+    if wanted:
+        kept = [
+            entry
+            for entry in pool
+            if isinstance(entry.get("platform"), str)
+            and entry["platform"].strip().lower() == wanted
+        ]
+    else:
+        kept = list(pool)
 
-    def is_non_linux(entry: dict[str, Any]) -> bool:
-        platform = entry.get("platform")
-        return isinstance(platform, str) and platform.strip().lower() in _NON_LINUX_PLATFORM_TOKENS
+    def sort_key(entry: dict[str, Any]) -> tuple[int, int]:
+        ref = entry.get("command_ref")
+        return (0, ref) if isinstance(ref, int) else (1, 0)
 
-    ordered = sorted(pool, key=is_non_linux)
-    return ordered[:limit]
+    ordered = sorted(kept, key=sort_key)  # stable
+    cap = max_commands_per_technique() if limit is None else limit
+    if cap <= 0 or len(ordered) <= cap:
+        return ordered
+    return ordered[:cap]
+
+
+def ordered_flow_from_payload(payload: dict[str, Any] | None, campaign_id: str) -> FlowView | None:
+    """Build a :class:`FlowView` in Dependency_Graph topological order from ``artifacts.flow``.
+
+    Reads the flow content (``structural_nodes`` and ``arestas``), orders the steps
+    with :func:`~app.services.ai.dependency_graph.topological_order` (ties broken by
+    step id) and returns one node per step. Returns ``None`` when the payload holds
+    no steps. Read only: the graph is never written back.
+    """
+    from app.services.ai.dependency_graph import (
+        DependencyGraph,
+        GraphEdge,
+        GraphNode,
+        topological_order,
+    )
+    from app.services.flow.flow_view import FlowEdgeView, FlowNodeView, FlowView
+
+    content = (payload or {}).get("content") or {}
+    raw_nodes = content.get("structural_nodes") or []
+    graph_nodes: dict[str, GraphNode] = {}
+    for raw in raw_nodes:
+        step_id, technique_id = raw.get("node_id"), raw.get("technique_id")
+        if (
+            isinstance(step_id, str)
+            and isinstance(technique_id, str)
+            and step_id not in graph_nodes
+        ):
+            graph_nodes[step_id] = GraphNode(
+                step_id=step_id,
+                technique_id=technique_id,
+                technique_name=raw.get("technique_name"),
+                tactic=raw.get("tactic"),
+            )
+    if not graph_nodes:
+        return None
+
+    edges = [
+        GraphEdge(source=e["de"], target=e["para"], origin=e.get("origin") or "agent_inferred")
+        for e in content.get("arestas") or []
+        if e.get("de") in graph_nodes and e.get("para") in graph_nodes
+    ]
+    graph = DependencyGraph(nodes=list(graph_nodes.values()), edges=edges)
+    return FlowView(
+        campaign_id=campaign_id,
+        name=campaign_id,
+        curated=False,
+        can_advance=True,
+        nodes=[
+            FlowNodeView(
+                node_id=step_id,
+                technique_id=graph_nodes[step_id].technique_id,
+                technique_name=graph_nodes[step_id].technique_name,
+                tactic=graph_nodes[step_id].tactic,
+            )
+            for step_id in topological_order(graph)
+        ],
+        edges=[FlowEdgeView(source=e.source, target=e.target) for e in edges],
+    )
 
 
 class AiOperationalizer:
@@ -170,6 +241,13 @@ class AiOperationalizer:
         parser: Callable[[str], dict] | None = None,
         trace_sink: list[dict] | None = None,
         image_resolver: Any = None,
+        technique_set: list[str] | None = None,
+        campaign_platform: str | None = None,
+        recorder: Any = None,
+        emulability: dict[str, tuple[str, str]] | None = None,
+        command_store: Callable[[str, str, str], int | None] | None = None,
+        target_plan: TargetPlan | None = None,
+        intel: dict[str, Any] | None = None,
     ) -> None:
         """Assemble the agent with lazily-injected collaborators.
 
@@ -196,6 +274,16 @@ class AiOperationalizer:
                 Defaults lazily to :func:`app.services.ai.tools.tool_parse_command`.
             image_resolver: :class:`ImageResolver` used by the negotiation to check
                 that an image exists for each technique. `None` skips that check.
+            emulability: Verdict per technique id, ``(kind, reason_code)`` with kind
+                ``container`` | ``dispensable`` | ``not_container`` (task 15.3).
+                ``not_container`` techniques are excluded, ``dispensable`` ones get no
+                commands. A technique without a verdict is treated as ``container``.
+            command_store: ``(technique_id, executor, command) -> technique_commands.id``,
+                called for every command the agent creates and that passes the checks.
+            target_plan: The baseline Target_Plan whose role tokens the agent may write.
+                Its token spellings are deferred (valid, no address yet). Without a plan
+                every ``{{TARGET_..._IP}}`` token is unknown and the command is discarded
+                with ``unknown_target_role``.
         """
         self._chat = chat
         self._memory = memory
@@ -204,6 +292,24 @@ class AiOperationalizer:
         # Optional ImageResolver for the negotiation's image check (design D14);
         # without it the check skips the image step.
         self._image_resolver = image_resolver
+        # Run selection (state keys ``technique_set`` and ``campaign_platform``).
+        # An empty or absent set means "no restriction" (legacy callers).
+        self._technique_set = frozenset(technique_set or ())
+        self._campaign_platform = campaign_platform
+        # Optional PhaseLogRecorder; never required, never raises.
+        self._recorder = recorder
+        self._emulability = dict(emulability or {})
+        self._command_store = command_store
+        self._target_plan = target_plan
+        # ``IntelFinding`` dump (``artifacts["intel"]``); ``None`` keeps the
+        # behavior exactly as before the intel phase existed (Req. 3.1, 3.2).
+        self._intel = intel
+        self._table_cache: PlaceholderTable | None = None
+        # Techniques left out by the emulability verdict, filled by the selection
+        # pass: ``{"technique_id", "reason_code"}`` (the Run_Manifest exclusion
+        # shape) and ``{"technique_id", "reason_code"}`` for the dispensable ones.
+        self.exclusions: list[dict[str, str]] = []
+        self.dispensable: list[dict[str, str]] = []
         # Optional Audit_Trace sink injected by the LangGraph ``node`` wrapper,
         # carried as an instance attribute — NOT an ``operationalize`` parameter —
         # so the ``@runtime_checkable`` ``OperationalizerByOrigin`` seam signature
@@ -264,6 +370,11 @@ class AiOperationalizer:
             campaign, flow, experience, llm_calls=llm_calls, selection_log=selection_log
         )
 
+        # Guard the Dependency_Graph (Req. 5.6): Step_Arguments for a step id that
+        # is not a graph node are rejected and recorded. The graph itself (``flow``)
+        # is only read in this phase and never written back (Req. 5.7).
+        selections = self._reject_unknown_steps(flow, selections, selection_log)
+
         environment_requirements, negotiation = self._negotiate(campaign, selections)
         abilities = self._build_abilities(selections)
         parameters = self._derive_parameters(campaign, selections)
@@ -308,6 +419,31 @@ class AiOperationalizer:
             origin=self.origin(),
         )
 
+    def _reject_unknown_steps(
+        self,
+        flow: FlowView,
+        selections: list[dict[str, Any]],
+        selection_log: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Drop Step_Arguments whose step id is not a node of the Dependency_Graph.
+
+        Read only on ``flow``: the graph is never modified (Req. 5.6, 5.7). Each
+        rejected id is recorded in ``selection_log`` and in the Phase_Log.
+        """
+        graph_step_ids = {getattr(n, "node_id", None) for n in getattr(flow, "nodes", []) or []}
+        accepted: list[dict[str, Any]] = []
+        for selection in selections:
+            step_id = selection.get("node_id")
+            if step_id in graph_step_ids:
+                accepted.append(selection)
+                continue
+            selection_log.append({"node_id": step_id, "event": "rejected_unknown_step"})
+            if self._recorder is not None:
+                self._recorder.validation(
+                    str(step_id), "unknown_step_id", {"technique_id": selection.get("technique_id")}
+                )
+        return accepted
+
     @staticmethod
     def _flow_summary(flow: FlowView) -> dict[str, Any]:
         """A compact, JSON-native summary of the attack flow for the trace ``agent_input``."""
@@ -326,6 +462,14 @@ class AiOperationalizer:
             "name": getattr(flow, "name", None),
             "nodes": nodes,
         }
+
+    def _placeholder_table(self) -> PlaceholderTable:
+        """Attacker tokens with addresses plus the plan role tokens as deferred (cached)."""
+        if self._table_cache is None:
+            from app.services.ai.address_placeholders import build_placeholder_table
+
+            self._table_cache = build_placeholder_table(self._target_plan)
+        return self._table_cache
 
     # -- Collaborators resolved lazily --------------------------------------
 
@@ -407,18 +551,33 @@ class AiOperationalizer:
         lookup = self._atomic_lookup()
         selections: list[dict[str, Any]] = []
         facts = self._campaign_facts(campaign, flow)
+        nodes_by_id = {getattr(n, "node_id", None): n for n in getattr(flow, "nodes", []) or []}
+        dependencies_by_step: dict[Any, list[Any]] = {}
+        for edge in getattr(flow, "edges", []) or []:
+            source = nodes_by_id.get(getattr(edge, "source", None))
+            if source is not None:
+                dependencies_by_step.setdefault(getattr(edge, "target", None), []).append(source)
 
         for node in getattr(flow, "nodes", []) or []:
             technique_id = getattr(node, "technique_id", None)
             if not technique_id:
                 # No technique to operationalize for this node (Req. 8.1).
                 continue
-
-            pool = lookup(technique_id) or []
-            if not pool:
+            if self._technique_set and technique_id not in self._technique_set:
+                # Outside the Technique_Set: never operationalized (Req. 4.5).
                 continue
-            pool = _truncate_pool_for_prompt(pool)
 
+            node_key = getattr(node, "node_id", None) or technique_id
+            if self._skip_by_emulability(node_key, technique_id, selection_log):
+                continue
+
+            # Atomic candidates are references. The Linux ones come first; when none
+            # exists the references of other platforms are still shown (with their
+            # platform) so the agent can adapt them or create its own command.
+            raw_pool = lookup(technique_id) or []
+            pool = select_candidates(raw_pool, self._campaign_platform) or select_candidates(
+                raw_pool, None
+            )
             chosen = self._choose_commands(
                 node,
                 pool,
@@ -426,8 +585,19 @@ class AiOperationalizer:
                 llm_calls=llm_calls,
                 facts=facts,
                 selection_log=selection_log,
+                dependencies=dependencies_by_step.get(getattr(node, "node_id", None), []),
             )
             if not chosen:
+                # No command survived the LLM call (after repair) nor the
+                # deterministic fallback: this step alone is unresolved (Req.
+                # 6.6, 6.7, 9.5). The other steps' Step_Arguments are untouched —
+                # this loop iteration simply contributes nothing for this node.
+                if selection_log is not None:
+                    selection_log.append({"node_id": node_key, "event": "unresolved"})
+                if self._recorder is not None:
+                    self._recorder.validation(
+                        node_key, "unresolved", {"technique_id": technique_id}
+                    )
                 continue
 
             # Self-check each proposed command (best-effort; the downstream
@@ -448,6 +618,39 @@ class AiOperationalizer:
 
         return selections
 
+    def _skip_by_emulability(
+        self,
+        node_key: str,
+        technique_id: str,
+        selection_log: list[dict[str, Any]] | None,
+    ) -> bool:
+        """Record and skip a technique the target cannot emulate or that needs no command.
+
+        ``not_container`` techniques are excluded (reason ``not_container:<code>``, the
+        Run_Manifest exclusion shape); ``dispensable`` ones stay in the flow but get no
+        commands and no LLM call. Returns ``True`` when the step must be skipped.
+        """
+        verdict = self._emulability.get(technique_id)
+        if verdict is None:
+            return False
+        kind, reason = verdict
+        if kind == "not_container":
+            reason_code = f"not_container:{reason}"
+            target, event = self.exclusions, "excluded"
+        elif kind == "dispensable":
+            reason_code = f"dispensable:{reason}"
+            target, event = self.dispensable, "dispensable"
+        else:
+            return False
+        entry = {"technique_id": technique_id, "reason_code": reason_code}
+        if entry not in target:
+            target.append(entry)
+        if selection_log is not None:
+            selection_log.append({"node_id": node_key, "event": event, **entry})
+        if self._recorder is not None:
+            self._recorder.validation(node_key, event, dict(entry))
+        return True
+
     def _choose_commands(
         self,
         node: Any,
@@ -457,6 +660,7 @@ class AiOperationalizer:
         llm_calls: list[dict[str, Any]] | None = None,
         facts: str | None = None,
         selection_log: list[dict[str, Any]] | None = None,
+        dependencies: list[Any] | None = None,
     ) -> list[dict[str, Any]]:
         """Pick the concrete commands to propose for ``node`` from its ``pool``.
 
@@ -477,6 +681,7 @@ class AiOperationalizer:
                     llm_calls=llm_calls,
                     facts=facts,
                     selection_log=selection_log,
+                    dependencies=dependencies,
                 )
                 if chosen:
                     return chosen
@@ -512,36 +717,37 @@ class AiOperationalizer:
         llm_calls: list[dict[str, Any]] | None = None,
         facts: str | None = None,
         selection_log: list[dict[str, Any]] | None = None,
+        dependencies: list[Any] | None = None,
     ) -> list[dict[str, Any]]:
-        """Ask the injected LLM to select/adapt the atomic tests for ``node``.
+        """Ask the injected LLM for the arguments of the candidates of ``node`` (one call per step).
 
-        Builds a compact prompt from the technique, the candidate command pool and
-        the retrieved cross-campaign experience, and invokes the chat model. The
-        model is expected to return a JSON array of command strings; anything it
-        returns is matched back against the pool (so the agent only proposes
-        commands that exist in the Atomic Red Team source) and normalized. A reply
-        that does not map onto the pool yields an empty selection, letting the
-        caller fall back deterministically.
+        The prompt shows the step, its dependencies and its candidates, with lab
+        addresses masked as placeholders. The model returns a JSON array of
+        ``{"candidate": <1-based index>, "arguments": {name: value}}``; code builds
+        each command from the candidate template and the values. A reply that does
+        not map onto the candidates yields an empty selection, letting the caller
+        fall back deterministically.
         """
         import json
 
-        prompt = self._build_prompt(node, pool, experience, facts)
+        node_key = getattr(node, "node_id", None) or getattr(node, "technique_id", None)
+        table = self._placeholder_table()
+        # Only entries that carry a command are shown, numbered from 1 in the
+        # prompt, so the model's "candidate" index maps onto this list.
+        shown = [entry for entry in pool if (entry.get("command") or "").strip()]
+
+        prompt = self._build_prompt(
+            node, shown, experience, facts, dependencies=dependencies, table=table
+        )
         reply = self._chat.invoke(prompt)
         text = getattr(reply, "content", reply)
         if not isinstance(text, str):
             text = str(text)
 
         if llm_calls is not None:
-            llm_calls.append(
-                {
-                    "node_id": getattr(node, "node_id", None)
-                    or getattr(node, "technique_id", None),
-                    "prompt": prompt,
-                    "response": text,
-                }
-            )
-
-        node_key = getattr(node, "node_id", None) or getattr(node, "technique_id", None)
+            llm_calls.append({"node_id": node_key, "prompt": prompt, "response": text})
+        if self._recorder is not None:
+            self._recorder.llm_call(node_key, prompt, text)
 
         def discard(reason: str, item: Any = None) -> None:
             if selection_log is not None:
@@ -553,6 +759,10 @@ class AiOperationalizer:
                         "item": item if isinstance(item, (str, dict)) else None,
                     }
                 )
+            if self._recorder is not None:
+                self._recorder.validation(
+                    node_key, reason, {"item": item if isinstance(item, (str, dict)) else None}
+                )
 
         try:
             proposed = json.loads(text)
@@ -563,33 +773,79 @@ class AiOperationalizer:
             discard("response_not_a_list")
             return []
 
-        by_command = {entry.get("command"): entry for entry in pool}
+        technique_id = getattr(node, "technique_id", None)
         chosen: list[dict[str, Any]] = []
-        for item in proposed:
-            # New form: {"template", "command"}. Old form: a plain string that
-            # stands for both the template and the final command.
-            if isinstance(item, str):
-                template, final = item, item
-            elif isinstance(item, dict):
-                template, final = item.get("template"), item.get("command")
-            else:
-                discard("item_has_unsupported_shape", None)
-                continue
-            if not isinstance(template, str) or template not in by_command:
-                discard("template_not_in_pool", item)
-                continue
-            if not isinstance(final, str) or not final.strip():
-                discard("command_is_empty_or_not_text", item)
-                continue
-            if _has_leftover_tokens(final):
-                discard("command_has_unresolved_placeholders", item)
-                continue
-            normalized = self._normalize_command(by_command[template])
-            normalized["command"] = final.strip()
-            normalized["parameters"] = self._annotate_parameters(
-                normalized, by_command[template].get("input_arguments")
+        failed_creates: list[tuple[dict[str, Any], str]] = []
+
+        def process(items: list[Any], *, allow_candidates: bool) -> None:
+            for item in items:
+                if not isinstance(item, dict):
+                    discard("item_has_unsupported_shape", None)
+                    continue
+                if "create" in item:
+                    created, reason = self._accept_created(
+                        node_key, technique_id, item.get("create"), table
+                    )
+                    if created is not None:
+                        chosen.append(created)
+                    else:
+                        discard(reason or "create_rejected", item)
+                        failed_creates.append((item, reason or "create_rejected"))
+                    continue
+                if not allow_candidates:
+                    discard("repair_reply_has_no_create", item)
+                    continue
+                index = item.get("candidate")
+                if (
+                    isinstance(index, bool)
+                    or not isinstance(index, int)
+                    or not 1 <= index <= len(shown)
+                ):
+                    discard("candidate_out_of_range", item)
+                    continue
+                arguments = item.get("arguments")
+                if arguments is None:
+                    arguments = {}
+                if not isinstance(arguments, dict):
+                    discard("arguments_not_an_object", item)
+                    continue
+                entry = shown[index - 1]
+                normalized = self._normalize_command(entry)
+                before = normalized["template"]
+                built = self._build_final(
+                    normalized["template"], arguments, entry.get("input_arguments"), table
+                )
+                if not built.command.strip():
+                    discard("command_is_empty_or_not_text", item)
+                    continue
+                after = built.command.strip()
+                if self._recorder is not None:
+                    table_used = sorted(
+                        {p.name for p in built.parameters if p.origin == "placeholder_table"}
+                    )
+                    self._recorder.replacement(node_key, before, after, table_used)
+                check = self._check_built_command(after, entry.get("name"))
+                if check is not None:
+                    discard(check, item)
+                    continue
+                normalized["command"] = after
+                normalized["parameters"] = [
+                    {"name": p.name, "value": p.value, "source": p.origin} for p in built.parameters
+                ]
+                chosen.append(normalized)
+
+        process(proposed, allow_candidates=True)
+
+        # One repair pass, only when a created command failed a check: the model is
+        # told why and may answer with corrected ``create`` objects.
+        if failed_creates:
+            repaired = self._repair_created(
+                prompt, text, failed_creates, node_key, llm_calls, selection_log
             )
-            chosen.append(normalized)
+            failed_creates.clear()
+            if repaired:
+                process(repaired, allow_candidates=False)
+
         if chosen and selection_log is not None:
             selection_log.append(
                 {
@@ -597,9 +853,148 @@ class AiOperationalizer:
                     "event": "accepted",
                     "arguments_source": "agent",
                     "accepted": len(chosen),
+                    "sources": [command.get("source") for command in chosen],
                 }
             )
+        for command in chosen:
+            if self._recorder is not None:
+                self._recorder.validation(
+                    node_key,
+                    "command_accepted",
+                    {
+                        "source": command.get("source"),
+                        "command_ref": command.get("command_ref"),
+                        "executor": command.get("name"),
+                    },
+                )
         return chosen
+
+    def _repair_created(
+        self,
+        prompt: str,
+        previous_reply: str,
+        failed: list[tuple[dict[str, Any], str]],
+        node_key: str | None,
+        llm_calls: list[dict[str, Any]] | None,
+        selection_log: list[dict[str, Any]] | None,
+    ) -> list[Any]:
+        """Ask the model once to correct the created commands that failed a check.
+
+        Returns the parsed JSON array of the reply, or ``[]`` when the reply is not one.
+        """
+        import json
+
+        reasons = "\n".join(f"- {reason}" for _, reason in failed)
+        repair_prompt = (
+            f"{prompt}\n\nYour previous reply was:\n{previous_reply}\n\n"
+            "These commands you created were rejected:\n"
+            f"{reasons}\n"
+            "Return a JSON array with corrected objects "
+            '{"create": {"executor": "sh|bash", "command": "...", "arguments": {...}}} '
+            "only. The command must run on Linux, use only the {{...}} address placeholders "
+            "for lab addresses and leave no #{name} placeholder without an argument value."
+        )
+        if selection_log is not None:
+            selection_log.append({"node_id": node_key, "event": "repair_attempt"})
+        reply = self._chat.invoke(repair_prompt)
+        text = getattr(reply, "content", reply)
+        if not isinstance(text, str):
+            text = str(text)
+        if llm_calls is not None:
+            llm_calls.append({"node_id": node_key, "prompt": repair_prompt, "response": text})
+        if self._recorder is not None:
+            self._recorder.llm_call(node_key, repair_prompt, text, kind="repair")
+        try:
+            parsed = json.loads(text)
+        except (ValueError, TypeError):
+            return []
+        return parsed if isinstance(parsed, list) else []
+
+    def _accept_created(
+        self,
+        node_key: str | None,
+        technique_id: str | None,
+        create: Any,
+        table: Any,
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """Validate and store a command the agent created for one step.
+
+        Runs the same checks as a built candidate (Linux executor and path style,
+        foreign addresses, leftover tokens) after resolving the address placeholders.
+        Returns ``(command, None)`` on success and ``(None, reason_code)`` on failure.
+        """
+        from app.services.ai.address_placeholders import resolve_address_placeholders
+        from app.services.environment.target_plan import TARGET_TOKEN_RE
+
+        if not isinstance(create, dict):
+            return None, "create_not_an_object"
+        executor = create.get("executor")
+        command_text = create.get("command")
+        if not isinstance(executor, str) or executor.strip().lower() not in _CREATE_EXECUTORS:
+            return None, "create_executor_invalid"
+        if not isinstance(command_text, str) or not command_text.strip():
+            return None, "command_is_empty_or_not_text"
+        arguments = create.get("arguments")
+        if arguments is None:
+            arguments = {}
+        if not isinstance(arguments, dict):
+            return None, "arguments_not_an_object"
+        if not isinstance(technique_id, str) or not technique_id:
+            return None, "create_without_technique"
+
+        executor = executor.strip().lower()
+        template = command_text.strip()
+        built = self._build_final(template, arguments, None, table)
+        after = built.command.strip()
+        if not after:
+            return None, "command_is_empty_or_not_text"
+        if self._recorder is not None:
+            table_used = sorted(
+                {p.name for p in built.parameters if p.origin == "placeholder_table"}
+            )
+            self._recorder.replacement(node_key, template, after, table_used)
+        unknown_tokens = resolve_address_placeholders(after, table).unknown_tokens
+        if any(TARGET_TOKEN_RE.fullmatch(token) for token in unknown_tokens):
+            return None, "unknown_target_role"
+        if unknown_tokens:
+            return None, "unknown_address_placeholder"
+        check = self._check_built_command(after, executor, require_linux=True)
+        if check is not None:
+            return None, check
+
+        command_ref = None
+        if self._command_store is not None:
+            command_ref = self._command_store(technique_id, executor, template)
+        return {
+            "name": executor,
+            "platform": _CREATED_PLATFORM,
+            "command": after,
+            "template": template,
+            "command_ref": command_ref,
+            "source": _CREATED_SOURCE,
+            "parameters": [
+                {"name": p.name, "value": p.value, "source": p.origin} for p in built.parameters
+            ],
+        }, None
+
+    @staticmethod
+    def _build_final(
+        template: str,
+        arguments: dict[str, Any] | None,
+        input_arguments: Any,
+        table: Any,
+    ) -> Any:
+        """Build the final command: address placeholders of the template, then the arguments.
+
+        :func:`build_command` only resolves ``{{...}}`` inside argument values, so a
+        template that carries an address placeholder itself (the commands the agent
+        created) is resolved here first.
+        """
+        from app.services.ai.address_placeholders import resolve_address_placeholders
+        from app.services.atomic_arguments import build_command
+
+        resolved = resolve_address_placeholders(template, table).text
+        return build_command(resolved, arguments, input_arguments, table)
 
     @staticmethod
     def _build_prompt(
@@ -607,12 +1002,20 @@ class AiOperationalizer:
         pool: list[dict[str, Any]],
         experience: list[dict[str, Any]],
         facts: str | None = None,
+        dependencies: list[Any] | None = None,
+        table: Any = None,
     ) -> str:
-        """Render the adaptation prompt (technique + templates + environment facts).
+        """Render the per-step prompt: the step, its dependencies and its candidates.
 
         Candidates are Command_Templates with their arguments; the Atomic
-        defaults are presented as suggestions only (Req. 12.2, 12.5, 12.6).
+        defaults are presented as suggestions only (Req. 12.2, 12.5, 12.6). Lab
+        addresses are replaced by Address_Placeholders in the whole prompt, so the
+        model never sees a concrete lab IP (Req. 8.1).
         """
+        from app.services.ai.address_placeholders import (
+            build_placeholder_table,
+            mask_addresses,
+        )
         from app.services.ai.command_context import (
             build_agent_command_context,
             render_candidates,
@@ -620,54 +1023,69 @@ class AiOperationalizer:
 
         technique_id = getattr(node, "technique_id", None)
         technique_name = getattr(node, "technique_name", None)
+        tactic = getattr(node, "tactic", None)
         candidates = render_candidates(build_agent_command_context(pool))
         hints = [hit.get("content") for hit in experience if hit.get("content")]
-        return (
-            "You operationalize one ATT&CK technique into contained lab commands.\n"
-            f"Technique: {technique_id} {technique_name or ''}\n"
-            "Each candidate below is an Atomic Red Team command TEMPLATE with "
-            "placeholders such as #{name}. The default values of the arguments "
-            "are only suggestions from the Atomic Red Team project (Windows paths, "
-            "example IPs) and may not exist in this campaign's environment.\n"
-            "The environment is emulated and changes with every campaign. Choose "
-            "a subset of the candidates and, for each one, decide the value of "
-            "every placeholder for THIS campaign: internal lab IPs, hosts, "
-            "containers and file paths. PathToAtomicsFolder (or "
-            "$PathToAtomicsFolder) is the folder where the payload files live in "
-            "the campaign container; replace it with a real path as well.\n"
+        dependency_lines = [
+            f"- {getattr(dep, 'technique_id', None) or '?'} "
+            f"{getattr(dep, 'technique_name', None) or ''}".rstrip()
+            for dep in dependencies or []
+        ]
+        prompt = (
+            "You operationalize ONE step of an attack flow: you choose or create "
+            "the command that emulates the technique.\n"
+            f"Step: {technique_id} {technique_name or ''} (tactic: {tactic or 'unknown'})\n"
+            "Steps that run before this one:\n"
+            + ("\n".join(dependency_lines) if dependency_lines else "- none")
+            + "\nThe target is a Linux container. Every command must run there "
+            "(sh or bash, POSIX paths, no PowerShell, no Windows paths).\n"
+            "The candidates below are REFERENCES from the Atomic Red Team base, not "
+            "the truth. Each one is a command TEMPLATE with placeholders such as "
+            "#{name}, and its platform is shown. A candidate for another platform "
+            "does not fit this target. The default values of the arguments are only "
+            "suggestions (Windows paths, example IPs) and may not exist in this "
+            "campaign's environment.\n"
+            "To use a candidate, give the value of every placeholder for THIS "
+            "campaign. If no candidate fits Linux, CREATE the command yourself.\n"
+            "Write lab addresses only as the {{...}} address placeholders shown "
+            "below, never as raw IPs. "
+            "PathToAtomicsFolder (or $PathToAtomicsFolder) is the folder where the "
+            "payload files live in the campaign container; give a real path for it "
+            "as well.\n"
             + (f"Campaign environment facts:\n{facts}\n" if facts else "")
             + "Candidates:\n"
-            + candidates
+            + (candidates or "none")
             + "\nKnown-good shapes from past campaigns:\n"
             + "\n".join(f"- {hint}" for hint in hints)
-            + "\nReturn a JSON array of objects "
-            '{"template": <the candidate template, copied verbatim>, '
-            '"command": <the final command>}. The final command must not '
-            "contain any #{name} placeholder or PathToAtomicsFolder. Return the "
-            "JSON array only."
+            + '\nReturn a JSON array. Each item is either {"candidate": <candidate '
+            'number>, "arguments": {<argument name>: <value>}} (do not write the '
+            'command itself) or {"create": {"executor": "sh" or "bash", '
+            '"command": "<command>", "arguments": {<argument name>: <value>}}} '
+            "for a command you create (arguments are optional and fill #{name} "
+            "placeholders of your command). Return the JSON array only."
         )
+        return mask_addresses(prompt, table if table is not None else build_placeholder_table())
 
-    @staticmethod
-    def _campaign_facts(campaign: str, flow: FlowView) -> str:
+    def _campaign_facts(self, campaign: str, flow: FlowView) -> str:
         """Environment facts really available at operationalization time."""
         from app.services.ai.command_context import render_campaign_facts
+        from app.services.environment.operationalizer import render_intel_facts
 
-        return render_campaign_facts(
+        facts = render_campaign_facts(
             campaign,
             getattr(flow, "name", None),
-            [
-                {
-                    "technique_id": getattr(n, "technique_id", None),
-                    "technique_name": getattr(n, "technique_name", None),
-                    "tactic": getattr(n, "tactic", None),
-                }
-                for n in getattr(flow, "nodes", []) or []
-            ],
+            # A step prompt names only its own step and its dependencies
+            # (Req. 6.4), so the other flow nodes are not listed here.
+            [],
+            plan=self._target_plan,
         )
+        intel_facts = render_intel_facts(self._intel)
+        if not intel_facts:
+            return facts
+        return f"{facts}\n{intel_facts}" if facts else intel_facts
 
-    @classmethod
     def _default_selection(
-        cls,
+        self,
         pool: list[dict[str, Any]],
         *,
         selection_log: list[dict[str, Any]] | None = None,
@@ -676,10 +1094,15 @@ class AiOperationalizer:
         """Deterministic fallback: first command per platform, defaults applied.
 
         Keeps the selection small and stable (one command per executor platform,
-        in pool order). Each template is resolved with the Atomic default
-        suggestions on the OUTPUT side only (never in the agent context); the
-        source is recorded in ``selection_log`` as ``atomic_defaults`` together
-        with the arguments that stayed unresolved (Req. 12.9).
+        in pool order). Each template is built with :func:`build_command` on the
+        OUTPUT side only (never in the agent context), resolving Address_Placeholders
+        against the lab table so Atomic Red Team example suggestions never leak a
+        foreign address; the source is recorded in ``selection_log`` as
+        ``atomic_defaults`` together with the arguments that stayed unresolved
+        (Req. 12.9). Every built command goes through the same platform, foreign
+        address and leftover-token checks as the LLM path (Req. 7.3, 9.2, 9.5,
+        10.5); a discarded command is logged and dropped rather than proposed, and
+        a technique left with no surviving command is reported as unresolved.
         """
         picked: list[dict[str, Any]] = []
         seen_platforms: set[str | None] = set()
@@ -700,25 +1123,61 @@ class AiOperationalizer:
                     picked.append(entry)
                     break
 
-        from app.services.atomic_arguments import resolve_command
-
+        table = self._placeholder_table()
         chosen: list[dict[str, Any]] = []
         for entry in picked:
-            normalized = cls._normalize_command(entry)
-            resolved = resolve_command(normalized["command"], entry.get("input_arguments"))
-            normalized["command"] = resolved.command
-            normalized["parameters"] = cls._annotate_parameters(
-                normalized, entry.get("input_arguments")
+            normalized = self._normalize_command(entry)
+            before = normalized["command"]
+            built = self._build_final(
+                normalized["template"], None, entry.get("input_arguments"), table
             )
+            after = built.command.strip()
+            if self._recorder is not None:
+                table_used = sorted(
+                    {p.name for p in built.parameters if p.origin == "placeholder_table"}
+                )
+                self._recorder.replacement(node_id, before, after, table_used)
+            check = self._check_built_command(after, entry.get("name"))
+            if check is not None:
+                if selection_log is not None:
+                    selection_log.append(
+                        {
+                            "node_id": node_id,
+                            "event": "discarded",
+                            "reason": check,
+                            "arguments_source": "atomic_defaults",
+                            "command_ref": normalized["command_ref"],
+                        }
+                    )
+                if self._recorder is not None:
+                    self._recorder.validation(
+                        node_id, check, {"command_ref": normalized["command_ref"]}
+                    )
+                continue
+            normalized["command"] = after
+            normalized["parameters"] = [
+                {"name": p.name, "value": p.value, "source": p.origin} for p in built.parameters
+            ]
             chosen.append(normalized)
+            if self._recorder is not None:
+                self._recorder.validation(
+                    node_id,
+                    "command_accepted",
+                    {
+                        "source": normalized.get("source"),
+                        "command_ref": normalized.get("command_ref"),
+                        "executor": normalized.get("name"),
+                    },
+                )
             if selection_log is not None:
                 selection_log.append(
                     {
                         "node_id": node_id,
                         "event": "selected",
+                        "source": normalized.get("source"),
                         "arguments_source": "atomic_defaults",
                         "command_ref": normalized["command_ref"],
-                        "unresolved_arguments": list(resolved.unresolved_arguments),
+                        "unresolved_arguments": list(built.unresolved),
                     }
                 )
         return chosen
@@ -761,6 +1220,41 @@ class AiOperationalizer:
             parameters.append({"name": name, "value": value, "source": source})
         return parameters
 
+    def _check_built_command(
+        self, command: str, executor: str | None, *, require_linux: bool = False
+    ) -> str | None:
+        """Run the platform, foreign-address and leftover-token checks on ``command``.
+
+        Returns the discard reason code of the first failing check, or ``None``
+        when ``command`` passes all of them. Used on both the LLM path and the
+        deterministic fallback (Req. 7.3, 9.2, 9.5, 10.5).
+        """
+        from app.services.ai.command_checks import (
+            executor_matches_platform,
+            find_foreign_addresses,
+        )
+        from app.services.environment.lab_topology import ATTACKER_STATIC_IPS
+        from app.services.environment.target_plan import TARGET_TOKEN_RE
+
+        if _has_leftover_tokens(command):
+            return "command_has_unresolved_placeholders"
+        deferred = self._placeholder_table().deferred
+        if any(token not in deferred for token in TARGET_TOKEN_RE.findall(command)):
+            return "unknown_target_role"
+        platform = "linux" if require_linux else self._campaign_platform
+        if platform and not executor_matches_platform(executor, command, platform):
+            return "platform_mismatch"
+        # Role tokens are neutral: their addresses do not exist yet (the URL host regex would
+        # otherwise read ``http://{{TARGET_WEB_IP}}/`` as a foreign host name).
+        neutral = {token.lower() for token in deferred}
+        if [
+            address
+            for address in find_foreign_addresses(command, ATTACKER_STATIC_IPS)
+            if address not in neutral
+        ]:
+            return "foreign_address"
+        return None
+
     @staticmethod
     def _normalize_command(entry: dict[str, Any]) -> dict[str, Any]:
         """Project an atomic-pool entry into the proposed-command shape.
@@ -770,12 +1264,14 @@ class AiOperationalizer:
         """
         command_ref = entry.get("command_ref")
         template = (entry.get("command") or "").strip()
+        source = entry.get("source")
         return {
             "name": entry.get("name"),
             "platform": entry.get("platform"),
             "command": template,
             "template": template,
             "command_ref": command_ref if isinstance(command_ref, int) else None,
+            "source": source if isinstance(source, str) and source else None,
         }
 
     def _self_check(self, commands: list[dict[str, Any]]) -> None:
@@ -853,6 +1349,7 @@ class AiOperationalizer:
             ability_views.append(
                 OperationalizationAbilityView(
                     ability_id=ability_id,
+                    node_id=selection.get("node_id"),
                     name=selection.get("technique_name"),
                     technique_id=selection.get("technique_id"),
                     technique_name=selection.get("technique_name"),
@@ -864,6 +1361,7 @@ class AiOperationalizer:
                             platform=command.get("platform"),
                             command=command.get("command"),
                             command_ref=command.get("command_ref"),
+                            source=command.get("source"),
                             template=command.get("template"),
                             parameters=[
                                 CommandParameterView(**parameter)
@@ -954,7 +1452,7 @@ class AiOperationalizer:
                     hosts_by_key[key] = host
 
             # Services inferred from the proposed commands (reused heuristic).
-            for service in _infer_services(commands, technique_id):
+            for service in _infer_services(commands, technique_id, self._intel):
                 key_s = (service.description, service.origin_technique)
                 if key_s not in seen_services:
                     services.append(service)
@@ -1052,10 +1550,10 @@ class AiOperationalizer:
     ) -> bool:
         """Try to change the technique's commands so ``objection`` goes away.
 
-        ``port_conflict`` moves the conflicting ports to free ones;
-        ``os_unsupported`` and ``requires_vm`` switch to the technique's Linux
-        commands from the Atomic pool. ``image_unavailable`` has no adjustment the
-        agent can make. Returns ``True`` when a command changed.
+        ``port_conflict`` moves the conflicting ports to free ones. The other
+        codes (``os_unsupported``, ``requires_vm``, ``image_unavailable``) have no
+        adjustment the agent can make, so the technique ends as ``not_emulable``
+        (no Linux fallback, Requirement 7.7). Returns ``True`` when a command changed.
         """
         from app.services.environment.requirements import ObjectionCode
 
@@ -1065,11 +1563,6 @@ class AiOperationalizer:
         if objection.code == ObjectionCode.PORT_CONFLICT:
             used = {port for req in requirements.values() for port in req.ports}
             return self._move_ports(technique_selections, objection.detail, used)
-        if objection.code in (ObjectionCode.OS_UNSUPPORTED, ObjectionCode.REQUIRES_VM):
-            switched = self._switch_to_linux_commands(technique_selections, objection.technique_id)
-            # A duplicate selection of the same technique may now be empty.
-            selections[:] = [s for s in selections if s["commands"]]
-            return switched
         return False
 
     def _move_ports(
@@ -1098,33 +1591,6 @@ class AiOperationalizer:
         if changed:
             self._self_check([c for s in selections for c in s["commands"]])
         return changed
-
-    def _switch_to_linux_commands(
-        self, selections: list[dict[str, Any]], technique_id: str
-    ) -> bool:
-        """Replace the commands with the pool's non-Windows ones, when there are any."""
-        pool = _truncate_pool_for_prompt(self._atomic_lookup()(technique_id) or [])
-        linux_pool = [
-            entry
-            for entry in pool
-            if not (
-                isinstance(entry.get("platform"), str)
-                and entry["platform"].strip().lower() in _NON_LINUX_PLATFORM_TOKENS
-            )
-        ]
-        replacement = (
-            self._default_selection(linux_pool, node_id=technique_id) if linux_pool else []
-        )
-        if not replacement or not selections:
-            return False
-        current = [c.get("command") for s in selections for c in s["commands"]]
-        if [c.get("command") for c in replacement] == current:
-            return False
-        self._self_check(replacement)
-        selections[0]["commands"] = replacement
-        for extra in selections[1:]:
-            extra["commands"] = []
-        return True
 
     def _reannotate(self, command: dict[str, Any], technique_id: str | None) -> None:
         """Recompute the Parameter_Source annotation after the command text changed."""
@@ -1276,6 +1742,13 @@ def build_agent(
     memory: ExperienceMemory | None = None,
     session: Any = None,
     trace_sink: list[dict] | None = None,
+    technique_set: list[str] | None = None,
+    campaign_platform: str | None = None,
+    recorder: Any = None,
+    emulability: dict[str, tuple[str, str]] | None = None,
+    command_store: Callable[[str, str, str], int | None] | None = None,
+    target_plan: TargetPlan | None = None,
+    intel: dict[str, Any] | None = None,
 ) -> AiOperationalizer:
     """Build the Operationalization phase :class:`AiOperationalizer`, resolving collaborators lazily.
 
@@ -1283,17 +1756,20 @@ def build_agent(
     the RAG :class:`~app.services.ai.memory.ExperienceMemory` on demand so that
     importing this module — and calling :func:`node` without a live backend —
     performs no I/O (Req. 1.7). Any collaborator that cannot be resolved (no
-    SEPINF config, no DB session for the memory) is simply left unset: the agent
+    LLM server config, no DB session for the memory) is simply left unset: the agent
     then degrades to its deterministic selection and proposes without RAG priming,
-    so the node stays usable and testable without the SEPINF endpoint.
+    so the node stays usable and testable without the LLM server endpoint.
 
     Args:
-        chat: An explicit chat model; when ``None`` the SEPINF factory is tried
+        chat: An explicit chat model; when ``None`` the LLM server factory is tried
             lazily and any configuration/import failure degrades to ``None``.
         memory: An explicit :class:`ExperienceMemory`; when ``None`` it is built
             from ``session`` if one is provided, else left unset.
         session: A SQLAlchemy ``Session`` used only to construct the default
             :class:`ExperienceMemory` when ``memory`` is not injected.
+        target_plan: The baseline Target_Plan (Plan_Seed) whose role tokens the agent may
+            offer to the model when it drafts commands. ``None`` leaves every
+            ``{{TARGET_..._IP}}`` token unknown, as before this parameter existed.
 
     Returns:
         A ready :class:`AiOperationalizer` with whatever collaborators resolved.
@@ -1340,7 +1816,131 @@ def build_agent(
         atomic_lookup=resolved_atomic,
         trace_sink=trace_sink,
         image_resolver=resolved_resolver,
+        technique_set=technique_set,
+        campaign_platform=campaign_platform,
+        recorder=recorder,
+        emulability=emulability,
+        command_store=command_store,
+        target_plan=target_plan,
+        intel=intel,
     )
+
+
+def resolve_run_package_id(session: Any, run_id: int | None, campaign_id: str) -> int | None:
+    """STIX package of the Run: from the manifest provenance, else the campaign's package."""
+    from sqlalchemy import select
+
+    from app.models.domain import AgentRun, StixPackage
+    from app.services.technique_emulability_classifier import resolve_campaign_package_id
+
+    if run_id is not None:
+        manifest = session.execute(
+            select(AgentRun.manifest).where(AgentRun.id == run_id)
+        ).scalar_one_or_none()
+        provenance = (manifest or {}).get("stix_provenance") if isinstance(manifest, dict) else None
+        if isinstance(provenance, dict):
+            raw_id = provenance.get("package_id")
+            if isinstance(raw_id, int) and session.get(StixPackage, raw_id) is not None:
+                return raw_id
+            version = provenance.get("version")
+            if version:
+                query = select(StixPackage.id).where(StixPackage.version == str(version))
+                if provenance.get("sha256"):
+                    query = query.where(StixPackage.sha256 == provenance["sha256"])
+                found = session.execute(
+                    query.order_by(StixPackage.id.desc()).limit(1)
+                ).scalar_one_or_none()
+                if found is not None:
+                    return found
+    return resolve_campaign_package_id(session, campaign_id)
+
+
+def classify_technique_set(
+    session: Any,
+    technique_ids: list[str],
+    *,
+    run_id: int | None = None,
+    campaign_id: str = "",
+) -> dict[str, tuple[str, str]]:
+    """Classify the Run's techniques on the target and commit the rows (task 15.3).
+
+    Uses a short session of its own on the same database as ``session`` and commits
+    at once, so the ``technique_emulability`` rows persist even if the Run's working
+    transaction is rolled back later. The verdicts are per STIX package: the package
+    of the Run (see :func:`resolve_run_package_id`). Returns
+    ``{technique_id: (kind, reason_code)}``; an empty dict without a session, without
+    ids or without a package.
+    """
+    if session is None or not technique_ids:
+        return {}
+    from sqlalchemy.orm import Session
+
+    from app.services.technique_emulability_classifier import ensure_classified
+
+    with Session(bind=session.get_bind()) as own:
+        try:
+            package_id = resolve_run_package_id(own, run_id, campaign_id)
+            if package_id is None:
+                return {}
+            verdicts = ensure_classified(own, package_id, technique_ids)
+            own.commit()
+        except Exception:
+            own.rollback()
+            raise
+    return {tid: (verdict.kind.value, verdict.reason_code) for tid, verdict in verdicts.items()}
+
+
+def empty_outcome(
+    technique_set: list[str], emulability: dict[str, tuple[str, str]]
+) -> tuple[Any, str] | None:
+    """Decide whether the Technique_Set left nothing to operationalize on the target.
+
+    Applies when every technique of the set is ``not_container`` or ``dispensable``
+    and at least one is ``not_container``. Returns ``(TerminationCode, message)``:
+    ``requires_windows_vm`` when a ``windows_only`` exclusion is among them, otherwise
+    ``empty_technique_set`` with the reason codes listed. ``None`` when some technique
+    can still be operationalized (or no technique was excluded).
+    """
+    from app.services.ai.termination import CAUSE_GLOSSARY, TerminationCode
+
+    if not technique_set:
+        return None
+    verdicts = [emulability.get(tid) for tid in technique_set]
+    if any(v is None or v[0] == "container" for v in verdicts):
+        return None
+    excluded = sorted(
+        {
+            (tid, v[1])
+            for tid, v in zip(technique_set, verdicts, strict=True)
+            if v and v[0] == "not_container"
+        }
+    )
+    if not excluded:
+        return None
+    if any(reason == "windows_only" for _, reason in excluded):
+        windows = TerminationCode.REQUIRES_WINDOWS_VM
+        return windows, CAUSE_GLOSSARY[windows]
+    codes = sorted({reason for _, reason in excluded})
+    message = (
+        "No technique of the Technique_Set can be emulated in a Docker Linux container. "
+        "Excluded as not_container: "
+        + ", ".join(f"{tid}={reason}" for tid, reason in excluded)
+        + f" (reason codes: {', '.join(codes)})."
+    )
+    return TerminationCode.EMPTY_TECHNIQUE_SET, message
+
+
+class OperationalizationEmptyError(RuntimeError):
+    """Raised by the node when the Run was failed with a named cause at the end of the phase.
+
+    The Run row already holds the termination cause (written before this is raised), so
+    the generic failure path only closes the Run's working transaction.
+    """
+
+    def __init__(self, code: Any, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.node = "operationalize"
 
 
 def _techniques_from_state(state: AgentState, session: Any = None) -> FlowView:
@@ -1420,7 +2020,60 @@ def _techniques_from_state(state: AgentState, session: Any = None) -> FlowView:
 
 
 def node(state: AgentState, *, session: Any = None) -> dict:
-    """LangGraph node for Operationalization phase — operationalize the campaign techniques.
+    """LangGraph node. Writes the Phase_Log of the attempt, also when it fails."""
+    from app.services.ai.phase_log import begin_phase_log, finish_phase_log
+
+    resolved_session = session if session is not None else state.get("_session")
+    recorder = begin_phase_log(state, "operationalization", resolved_session)
+    sink: list[dict] = []
+    failure: BaseException | None = None
+    delta: dict | None = None
+    try:
+        delta = _run_node(state, session, sink, recorder)
+        return delta
+    except BaseException as exc:
+        failure = exc
+        raise
+    finally:
+        finish_phase_log(
+            recorder,
+            failed=failure is not None,
+            traces=sink,
+            output=((delta or {}).get("artifacts") or {}).get("operationalization"),
+            exc=failure,
+            session=resolved_session,
+        )
+
+
+def _build_plan_seed(
+    run_id: int | None, technique_set: list[str], session: Any = None
+) -> TargetPlan | None:
+    """Build the Plan_Seed the agent may offer as role tokens, or ``None`` when it cannot.
+
+    Calls the same :meth:`~app.services.environment.target_plan.RuleTargetPlanner.seed`
+    the environment phase's ``env_agent._build_target_context`` calls, with the same
+    ``run_id`` and ``technique_set`` — the seed is a pure function of those two inputs
+    (plus the emulability verdicts already stored for the Run), so building it here and
+    again in the environment phase yields the identical Target_Specs and baseline
+    Network_Specs for a given Run (same role keys, same plan hash before refinement).
+    That identity is what lets ``plan_targets`` later match the roles the commands
+    approved here already reference (Req. 3.1, 3.2, 20.2).
+
+    Returns ``None`` without raising when the run id is unknown or no session is
+    available: the agent then offers no role token, exactly as before this
+    parameter existed, and the environment phase still fails closed on
+    ``missing_target_context``/``plan_targets`` rather than operating on a guess.
+    """
+    if not isinstance(run_id, int) or isinstance(run_id, bool) or session is None:
+        return None
+
+    from app.services.environment.target_plan import RuleTargetPlanner
+
+    return RuleTargetPlanner().seed(session, run_id, technique_set)
+
+
+def _run_node(state: AgentState, session: Any, sink: list[dict], recorder: Any = None) -> dict:
+    """Operationalize the campaign techniques.
 
     Builds the :class:`AiOperationalizer` with lazily-resolved collaborators
     (:func:`build_agent`), reads the campaign techniques from ``stix_campaign_techniques``,
@@ -1448,16 +2101,59 @@ def node(state: AgentState, *, session: Any = None) -> dict:
     # LLM call sites; we stamp the current iteration and return it under the
     # append-only ``traces`` channel (design §A). The ``Annotated[list[dict], add]``
     # reducer merges it. The sink is passed through the constructor (not
-    # ``operationalize``) so the seam signature is unchanged.
-    sink: list[dict] = []
+    # ``operationalize``) so the seam signature is unchanged. The ``node`` wrapper
+    # owns the list so a failed phase still logs what it collected.
     # The session is threaded by ``build_graph`` as a bound kwarg so the agent's
     # Atomic Red Team command pool and RAG come from the DATABASE, never from disk
     # (task 14.1, Req. 12.1, 12.3, 5.2). A legacy ``state["_session"]`` channel is
     # honoured so direct callers/tests keep working.
     resolved_session = session if session is not None else state.get("_session")
-    flow = _techniques_from_state(state, resolved_session)
-    agent = build_agent(session=resolved_session, trace_sink=sink)
+    technique_set = list(state.get("technique_set") or [])
+    # Steps come from the Dependency_Graph of the flow phase, in topological order.
+    # Without a flow artifact the campaign techniques are used, in Technique_Set order.
+    flow = ordered_flow_from_payload((state.get("artifacts") or {}).get("flow"), campaign_id)
+    if flow is None:
+        flow = _techniques_from_state(state, resolved_session)
+        if technique_set:
+            rank = {tid: index for index, tid in enumerate(technique_set)}
+            flow.nodes.sort(key=lambda n: rank.get(n.technique_id, len(rank)))
+    run_id = state.get("run_id") if isinstance(state.get("run_id"), int) else None
+    target_plan = _build_plan_seed(run_id, technique_set, resolved_session)
+
+    # Emulability is decided on the target, here, for the Run's techniques only. The
+    # rows are committed by a short session of their own (see classify_technique_set).
+    classify_ids = technique_set or [
+        n.technique_id for n in getattr(flow, "nodes", []) or [] if getattr(n, "technique_id", None)
+    ]
+    emulability = classify_technique_set(
+        resolved_session,
+        list(dict.fromkeys(classify_ids)),
+        run_id=run_id,
+        campaign_id=campaign_id,
+    )
+
+    from app.services.ai.agent_commands import make_command_store, run_model_name
+
+    agent = build_agent(
+        session=resolved_session,
+        trace_sink=sink,
+        technique_set=technique_set,
+        campaign_platform=state.get("campaign_platform"),
+        recorder=recorder,
+        emulability=emulability,
+        command_store=make_command_store(
+            resolved_session,
+            run_id=run_id,
+            model=run_model_name(resolved_session, run_id),
+        ),
+        target_plan=target_plan,
+        intel=(state.get("artifacts") or {}).get("intel") or None,
+    )
     produced = agent.operationalize(campaign_id, flow)
+
+    _record_exclusions_and_maybe_fail(
+        resolved_session, run_id, agent, technique_set or classify_ids, emulability
+    )
 
     iteration = state.get("iteration", 0)
     for trace in sink:
@@ -1481,6 +2177,42 @@ def node(state: AgentState, *, session: Any = None) -> dict:
         ],
         "traces": sink,
     }
+
+
+def _record_exclusions_and_maybe_fail(
+    session: Any,
+    run_id: int | None,
+    agent: AiOperationalizer,
+    technique_set: list[str],
+    emulability: dict[str, tuple[str, str]],
+) -> None:
+    """Append the not_container exclusions to the Run_Manifest and fail an empty Run.
+
+    The store writes through its own session and commits at once, so both survive the
+    rollback of the working session that follows a failed phase. When nothing is left
+    to operationalize on the target the Run is failed with its named cause
+    (``requires_windows_vm`` or ``empty_technique_set``) and
+    :class:`OperationalizationEmptyError` is raised; the generic failure path then
+    finds the Run already terminal and keeps that cause.
+    """
+    outcome = empty_outcome(list(dict.fromkeys(technique_set)), emulability)
+    if run_id is None or session is None:
+        if outcome is not None:
+            raise OperationalizationEmptyError(*outcome)
+        return
+
+    from sqlalchemy.orm import Session
+
+    from app.services.ai.run_state import RunStateStore
+
+    bind = session.get_bind()
+    store = RunStateStore(session_factory=lambda: Session(bind=bind))
+    if agent.exclusions:
+        store.append_exclusions(run_id, list(agent.exclusions))
+    if outcome is not None:
+        code, message = outcome
+        store.fail_before_start(run_id, code, message, None, phase="operationalization")
+        raise OperationalizationEmptyError(code, message)
 
 
 def persist_phase_output(

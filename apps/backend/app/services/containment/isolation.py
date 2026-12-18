@@ -48,6 +48,7 @@ import ipaddress
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
+from app.services.containment.docker_engine_query import DockerUnavailable
 from app.services.containment.subnets import is_internal_ip, is_internal_subnet
 
 # Network names that are always treated as external/bridge, regardless of flags.
@@ -116,6 +117,7 @@ class ContainerInspector(Protocol):
 
         Raises:
             ContainerNotFound: if the container does not exist.
+            DockerUnavailable: if the Docker Engine cannot be read.
         """
         ...
 
@@ -124,6 +126,7 @@ class ContainerInspector(Protocol):
 
         Raises:
             NetworkNotFound: if the network does not exist.
+            DockerUnavailable: if the Docker Engine cannot be read.
         """
         ...
 
@@ -154,6 +157,8 @@ class ContainerIsolationVerdict:
             network 'X'"``.
         external_networks: Names of attached networks judged non-internal.
         external_dns: DNS servers judged external.
+        unverifiable: True when the Docker Engine could not be read, so isolation
+            could not be verified. Always accompanied by ``isolated=False``.
     """
 
     container: str
@@ -161,6 +166,7 @@ class ContainerIsolationVerdict:
     reasons: tuple[str, ...] = ()
     external_networks: tuple[str, ...] = ()
     external_dns: tuple[str, ...] = ()
+    unverifiable: bool = False
 
 
 @dataclass(frozen=True)
@@ -216,6 +222,16 @@ def _is_external_dns(server: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def _unverifiable_verdict(container: str) -> ContainerIsolationVerdict:
+    """Fail-closed verdict for a container whose isolation could not be read."""
+    return ContainerIsolationVerdict(
+        container=container,
+        isolated=False,
+        reasons=("cannot verify isolation: docker engine unreachable",),
+        unverifiable=True,
+    )
+
+
 def _classify_container(container: str, inspector: ContainerInspector) -> ContainerIsolationVerdict:
     """Classify a single container as isolated or not, with reasons.
 
@@ -235,6 +251,8 @@ def _classify_container(container: str, inspector: ContainerInspector) -> Contai
             isolated=False,
             reasons=("container not found in the Docker Engine API",),
         )
+    except DockerUnavailable:
+        return _unverifiable_verdict(container)
 
     # Rule 1: must be attached to at least one network.
     if not info.network_names:
@@ -253,6 +271,8 @@ def _classify_container(container: str, inspector: ContainerInspector) -> Contai
             external_networks.append(network_name)
             reasons.append(f"network '{network_name}' not found in the Docker Engine API")
             continue
+        except DockerUnavailable:
+            return _unverifiable_verdict(container)
 
         if not net.internal:
             external_networks.append(network_name)
@@ -316,6 +336,15 @@ def verify_isolation(containers: list[str], inspector: ContainerInspector) -> Is
 # ---------------------------------------------------------------------------
 
 
+def _is_docker_not_found(exc: BaseException) -> bool:
+    """True only for ``docker.errors.NotFound`` (the object does not exist)."""
+    try:
+        from docker.errors import NotFound
+    except ImportError:  # pragma: no cover - dependency is declared
+        return False
+    return isinstance(exc, NotFound)
+
+
 class DockerSdkInspector:
     """Adapts the real ``docker`` SDK to the :class:`ContainerInspector` interface.
 
@@ -352,8 +381,10 @@ class DockerSdkInspector:
     def get_container_network_info(self, container: str) -> ContainerNetworkInfo:
         try:
             obj = self._client.containers.get(container)  # type: ignore[attr-defined] -- docker client is typed as object to keep the docker SDK optional
-        except Exception as exc:  # docker.errors.NotFound and friends
-            raise ContainerNotFound(container) from exc
+        except Exception as exc:
+            if _is_docker_not_found(exc):
+                raise ContainerNotFound(container) from exc
+            raise DockerUnavailable(f"cannot inspect container '{container}': {exc}") from exc
         attrs = getattr(obj, "attrs", {}) or {}
         networks = attrs.get("NetworkSettings", {}).get("Networks", {}) or {}
         host_config = attrs.get("HostConfig", {}) or {}
@@ -367,8 +398,10 @@ class DockerSdkInspector:
     def get_network_info(self, network_name: str) -> NetworkInfo:
         try:
             obj = self._client.networks.get(network_name)  # type: ignore[attr-defined] -- docker client is typed as object to keep the docker SDK optional
-        except Exception as exc:  # docker.errors.NotFound and friends
-            raise NetworkNotFound(network_name) from exc
+        except Exception as exc:
+            if _is_docker_not_found(exc):
+                raise NetworkNotFound(network_name) from exc
+            raise DockerUnavailable(f"cannot inspect network '{network_name}': {exc}") from exc
         attrs = getattr(obj, "attrs", {}) or {}
         internal = bool(attrs.get("Internal", False))
         ipam_config = (attrs.get("IPAM", {}) or {}).get("Config", []) or []

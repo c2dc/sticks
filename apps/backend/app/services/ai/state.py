@@ -20,6 +20,7 @@ from typing import Annotated, TypedDict
 class PhaseArtifacts(TypedDict, total=False):
     """Serialized per-phase outputs produced in the current iteration."""
 
+    intel: dict  # IntelFinding.model_dump()
     flow: dict  # ProducedFlow.model_dump()
     operationalization: dict  # ProducedOperationalization.model_dump()
     environment: dict  # ProvisionedEnvironment.model_dump()
@@ -91,6 +92,7 @@ class AgentState(TypedDict, total=False):
     """
 
     campaign_id: str
+    run_id: int  # agent_runs.id; keys the Phase_Log of each phase attempt
     iteration: int  # 0-based, incremented on each loop
     max_iterations: int  # guard
     retrieved_experience: list[dict]  # RAG hits injected into prompts
@@ -102,7 +104,16 @@ class AgentState(TypedDict, total=False):
     history: Annotated[list[dict], add]  # append-only per-node trace (reducer)
     traces: Annotated[list[dict], add]  # NEW: per-node input+processing trace
     error: str | None
+    # Information-gap router. ``information_need`` is ``{from_phase, ask, asked_by,
+    # resume_to}`` while a phase waits for another phase's answer, else None.
+    information_need: dict | None
+    routing_hops: int  # hops used so far in this run
+    routing_budget: int  # maximum hops per run
     # Attack flows already presented in this run (from ``agent_runs.flow_proposals``);
     # the flow phase avoids them when asked to generate another one.
+    # Deterministic selection made at Run start (Selection_Policy); never chosen by the LLM.
+    campaign_platform: str | None  # "windows" | "linux" | "macos"
+    technique_set: list[str]  # ordered Technique_Set
+    technique_exclusions: list[dict]  # [{technique_id, reason_code}]
     excluded_flow_ids: list[int]
     excluded_hashes: list[str]

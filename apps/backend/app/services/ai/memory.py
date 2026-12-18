@@ -136,7 +136,7 @@ class ExperienceStorageError(RuntimeError):
 
 @runtime_checkable
 class Embedder(Protocol):
-    """Lazy embedding provider (SEPINF or a sentence-transformer). Injected.
+    """Lazy embedding provider (LLM server or a sentence-transformer). Injected.
 
     Any object exposing an ``embed(text) -> list[float]`` method structurally
     satisfies this Protocol; being ``@runtime_checkable`` lets callers assert

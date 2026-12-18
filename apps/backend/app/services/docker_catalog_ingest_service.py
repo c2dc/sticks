@@ -23,6 +23,14 @@ Collaborators and boundaries:
   description+services into the ``experience_memory`` Vector_Store with
   ``metadata.source = "docker_image_catalog"`` (Req. 5.3).
 
+Text only, no port data: this ingest reads repository names and descriptions
+and never pulls image layers or manifests, so it cannot know which ports an
+image exposes. Entries are therefore created with empty ``services``. Port and
+service data (``image_catalog.ports`` / ``services``) is filled afterwards by
+the separate ``PortEnricher`` in
+:mod:`app.services.image_port_enrichment_service`, using the pure helpers of
+:mod:`app.services.image_port_data` (curated data and registry metadata).
+
 Idempotency follows the table's ``UniqueConstraint(image, target_os)``: each
 entry is persisted only after a check-before-insert on that key, so re-running
 the ingest reuses the existing row rather than duplicating it (Req. 5.5).
@@ -138,8 +146,11 @@ class DockerCatalogEntry:
     ``image`` is the image reference persisted into ``image_catalog.image``
     (e.g. ``"nginx:1.25"`` or ``"library/nginx"``); ``target_os`` is the OS the
     image is cataloged for (``linux`` | ``windows``); ``services`` is the
-    optional list of services/ports the image covers (persisted as the JSON
-    ``image_catalog.services``); ``description`` is the free-form overview text
+    list of services the image covers (persisted as the JSON
+    ``image_catalog.port_services``). The text-only fetcher always leaves it empty;
+    port and service data comes from the separate ``PortEnricher``
+    (:mod:`app.services.image_port_enrichment_service`), not from this ingest.
+    ``description`` is the free-form overview text
     persisted into ``image_catalog.notes`` and embedded for semantic search.
 
     No image layers are carried — this is text only (Req. 5.1).
@@ -509,6 +520,8 @@ class DockerHubCatalogFetcher:
 
         Entries without a description are dropped (useless for semantic search).
         The target OS is always ``linux`` (no official Windows images on the Hub).
+        ``services`` stays empty: Hub text carries no port data, and the
+        ``PortEnricher`` fills it later.
         """
         if not isinstance(result, dict):
             return None
@@ -634,7 +647,7 @@ class DockerCatalogIngestService:
                 image=row.image,
                 target_os=row.target_os,
                 description=row.notes or "",
-                services=tuple(row.services or ()),
+                services=tuple(row.port_services or ()),
             )
             stored, error = self._vectorize_entry(entry)
             if stored:
@@ -670,7 +683,7 @@ class DockerCatalogIngestService:
             ImageCatalog(
                 image=entry.image,
                 target_os=entry.target_os,
-                services=list(entry.services) if entry.services else None,
+                port_services=list(entry.services) if entry.services else None,
                 notes=entry.description or None,
             )
         )

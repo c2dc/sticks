@@ -357,3 +357,132 @@ export function getPackageAnalytics(
     `/stix/bases/${encodeURIComponent(version)}/analytics`,
   )
 }
+
+// ===========================================================================
+// Emulability intelligence (data analysis area).
+// ===========================================================================
+
+/** How many techniques fall in each emulability kind (backend `by_kind`). */
+export interface EmulabilityByKind {
+  container: number
+  dispensable: number
+  not_container: number
+}
+
+/** Headline answers of the emulability intelligence (backend `summary`). */
+export interface EmulabilitySummary {
+  emulable_in_container: number
+  dispensable: number
+  vm_candidates: number
+  out_of_scope_targets: number
+}
+
+/** Technique count per classification reason code. */
+export interface EmulabilityReasonCount {
+  reason_code: string
+  kind: string
+  count: number
+}
+
+/** Technique count per ATT&CK platform. */
+export interface EmulabilityPlatformCount {
+  platform: string
+  count: number
+}
+
+/** The nine fixed target categories of the breakdown, in display order. */
+export type EmulabilityTargetCategory =
+  | "windows_only"
+  | "linux_capable"
+  | "macos_only"
+  | "windows_macos"
+  | "network_devices"
+  | "hypervisor_esxi"
+  | "cloud_services"
+  | "pre_attack"
+  | "other_mixed"
+
+/** A platform combination of the `other_mixed` category and its technique count. */
+export interface EmulabilityPlatformCombination {
+  platforms: string[]
+  count: number
+}
+
+/** Headline figures of the active techniques used by at least one campaign. */
+export interface EmulabilityCampaignUsedSummary {
+  techniques_total: number
+  by_kind: EmulabilityByKind
+  summary: EmulabilitySummary
+}
+
+/** Campaign-used scope with the breakdowns the panel toggles between. */
+export interface EmulabilityCampaignUsed extends EmulabilityCampaignUsedSummary {
+  by_reason: EmulabilityReasonCount[]
+  by_target_category: EmulabilityCategoryCount[]
+  other_combinations: EmulabilityPlatformCombination[]
+}
+
+/** Technique count per target category. */
+export interface EmulabilityCategoryCount {
+  category: EmulabilityTargetCategory
+  count: number
+}
+
+/**
+ * Emulability intelligence of one STIX version
+ * (`GET /api/stix/bases/{version}/emulability`). The main figures cover all
+ * active (not revoked, not deprecated) techniques of the version; `campaign_used`
+ * covers the subset used by at least one campaign. The server persists the
+ * verdicts the first time they are computed.
+ */
+export interface StixPackageEmulability {
+  version: string
+  scope: "all_techniques"
+  /** Active techniques (same value as `techniques_total_active`). */
+  techniques_total: number
+  techniques_total_active: number
+  techniques_revoked_or_deprecated: number
+  platform_data_available: boolean
+  by_kind: EmulabilityByKind
+  summary: EmulabilitySummary
+  by_reason: EmulabilityReasonCount[]
+  by_platform: EmulabilityPlatformCount[]
+  by_target_category: EmulabilityCategoryCount[]
+  other_combinations: EmulabilityPlatformCombination[]
+  blocking_techniques_by_reason: Record<string, string[]>
+  campaign_used: EmulabilityCampaignUsed
+}
+
+/**
+ * One row of the version comparison (`GET /api/stix/emulability/versions`):
+ * figures for all active techniques plus the campaign-used subset.
+ */
+export interface StixEmulabilityVersionRow {
+  version: string
+  techniques_total: number
+  techniques_revoked_or_deprecated: number
+  platform_data_available: boolean
+  by_kind: EmulabilityByKind
+  summary: EmulabilitySummary
+  campaign_used: EmulabilityCampaignUsedSummary
+}
+
+/**
+ * Fetch the emulability intelligence of a persisted version
+ * (`GET /api/stix/bases/{version}/emulability`). Read-only.
+ */
+export function getPackageEmulability(
+  version: string,
+): Promise<StixPackageEmulability> {
+  return api.get<StixPackageEmulability>(
+    `/stix/bases/${encodeURIComponent(version)}/emulability`,
+  )
+}
+
+/**
+ * Fetch one emulability row per persisted version, newest first
+ * (`GET /api/stix/emulability/versions`). Read-only.
+ */
+export function getEmulabilityVersions(): Promise<StixEmulabilityVersionRow[]> {
+  return api.get<StixEmulabilityVersionRow[]>("/stix/emulability/versions")
+}

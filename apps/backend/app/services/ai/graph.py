@@ -1,6 +1,6 @@
 """LangGraph assembly for the AI curation loop.
 
-Will host ``build_graph()`` wiring the ``StateGraph`` nodes (orchestrate -> operationalize -> flow
+Will host ``build_graph()`` wiring the ``StateGraph`` nodes (orchestrate -> intel -> operationalize -> flow
 -> operationalize -> environment -> execute -> evaluate), the linear edges, the
 conditional edge after evaluation and the max-iteration guard (task 14.2).
 
@@ -118,6 +118,7 @@ def execute_node(
             abilities=abilities,
             adversary_id=adversary_id,
             confirmed=True,
+            run_id=state.get("run_id"),
             adversary_payload=adversary_payload,
         )
         return {
@@ -151,6 +152,7 @@ def execute_node(
                 abilities=abilities,
                 adversary_id=adversary_id,
                 confirmed=True,
+                run_id=state.get("run_id"),
                 adversary_payload=adversary_payload,
             )
         finally:
@@ -489,7 +491,7 @@ def _normalize(value: Any) -> Any:
 #     experience set when retrieval yields nothing or the memory is unreachable
 #     (Req. 1.2, 1.3 — the memory already degrades to ``[]`` on unavailability);
 #   * seeds the short-term-memory counters ``iteration`` (default 0) and
-#     ``max_iterations`` from configuration (``SepinfSettings.max_iterations``,
+#     ``max_iterations`` from configuration (``LlmServerSettings.max_iterations``,
 #     default 3 per Req. 3.6), applying the default 3 and recording a warning when
 #     the configured value is absent, non-integer, or < 1 (Req. 3.7).
 #
@@ -524,7 +526,7 @@ def orchestrate_node(
     unavailability, and this node additionally tolerates a missing memory/session.
 
     Iteration seeding (Req. 3.6, 3.7): ``max_iterations`` is read from
-    configuration (:attr:`SepinfSettings.max_iterations`, default 3). When the
+    configuration (:attr:`LlmServerSettings.max_iterations`, default 3). When the
     configured value is absent, non-integer, or less than 1 the default of 3 is
     applied and a warning is recorded (both logged and carried on the returned
     ``history`` trace) noting the invalid/missing value was replaced. ``iteration``
@@ -567,11 +569,31 @@ def orchestrate_node(
         "retrieved_experience": experience,
         "iteration": iteration,
         "max_iterations": max_iterations,
+        "information_need": None,
+        "routing_hops": 0,
+        "routing_budget": _resolve_routing_budget(),
         "history": [trace],
     }
 
 
 # -- orchestrate node helpers (task 14.1) -------------------------------------
+
+# Default per-run budget of information-gap routing hops, applied when the
+# ``STICKS_ROUTING_BUDGET`` setting is absent, non-integer or negative.
+_DEFAULT_ROUTING_BUDGET = 3
+
+
+def _resolve_routing_budget() -> int:
+    """Read ``Settings.routing_budget`` (``STICKS_ROUTING_BUDGET``); default 3 when unusable."""
+    try:
+        from app.core.config import get_settings
+
+        configured: Any = get_settings().routing_budget
+    except Exception:  # noqa: BLE001 -- unreadable config -> default
+        return _DEFAULT_ROUTING_BUDGET
+    if isinstance(configured, bool) or not isinstance(configured, int) or configured < 0:
+        return _DEFAULT_ROUTING_BUDGET
+    return configured
 
 
 def _retrieve_experience(
@@ -614,9 +636,9 @@ def _retrieve_experience(
             return []
 
     try:
-        from app.services.ai.config import get_sepinf_settings
+        from app.services.ai.config import get_llm_server_settings
 
-        retrieval_k = get_sepinf_settings().retrieval_k
+        retrieval_k = get_llm_server_settings().retrieval_k
     except Exception:  # noqa: BLE001 -- fall back to the memory's own default k
         retrieval_k = 5
 
@@ -642,16 +664,16 @@ def _retrieve_experience(
 def _resolve_max_iterations() -> tuple[int, str | None]:
     """Resolve ``max_iterations`` from config, defaulting to 3 (Req. 3.6, 3.7).
 
-    Reads :attr:`SepinfSettings.max_iterations` and returns it when it is a valid
+    Reads :attr:`LlmServerSettings.max_iterations` and returns it when it is a valid
     integer >= 1. When the value is absent, non-integer, or less than 1 — or the
     settings cannot be read at all — the default of 3 is returned together with a
     warning string recording that the invalid/missing value was replaced, which
     the caller both logs and carries on the run trace (Req. 3.7).
     """
     try:
-        from app.services.ai.config import get_sepinf_settings
+        from app.services.ai.config import get_llm_server_settings
 
-        configured: Any = get_sepinf_settings().max_iterations
+        configured: Any = get_llm_server_settings().max_iterations
     except Exception as exc:  # noqa: BLE001 -- missing/unreadable config -> default
         warning = (
             f"max_iterations configuration could not be read ({type(exc).__name__}); "
@@ -823,8 +845,124 @@ def _route_after_eval(state):
     return globals()["route_after_eval"](state)
 
 
+# --- information-gap router (campaign-intel-and-service-identity, design section 5) ---
+#
+# A phase that cannot proceed sets ``information_need`` and returns
+# ``Command(goto="router")``. The ``router`` node then sends the run to the phase that
+# can answer (earlier, later or non-adjacent) while the per-run ``routing_budget``
+# lasts; that phase returns ``Command(goto=resume_to)`` to hand control back. When the
+# budget is spent or the need is malformed, the router clears the need, records it and
+# resumes ``resume_to`` so the asker proceeds with the gap (fail closed). Runs where no
+# phase sets ``information_need`` never reach this node, so the linear graph is unchanged.
+
+# Phases that can ask or answer (graph node names), with the AgentPhase values mapped.
+_ROUTABLE_PHASES = {
+    "intel": "intel",
+    "operationalize": "operationalize",
+    "operationalization": "operationalize",
+    "flow": "flow",
+    "environment": "environment",
+}
+
+
+def _routable(value: Any) -> str | None:
+    """Return the graph node name for a phase key or ``AgentPhase`` value, else None."""
+    return _ROUTABLE_PHASES.get(value) if isinstance(value, str) else None
+
+
+# Refusals allowed beyond ``routing_budget`` before the router ends the run.
+_REFUSAL_ALLOWANCE = 10
+
+
+def router(state: AgentState) -> Any:
+    """Information-gap router node: route to the answering phase or fail closed.
+
+    Reads ``information_need`` (``{from_phase, ask, asked_by, resume_to}``),
+    ``routing_hops`` and ``routing_budget``. With budget left and a well-formed need it
+    increments ``routing_hops``, appends a ``routing_hop`` history entry (who asked, who
+    answers, why) and goes to ``from_phase``. Otherwise it clears the need, records why
+    and goes to ``resume_to``. A need whose ``resume_to`` is unusable ends the run
+    instead, with ``error`` set, because there is no phase to resume.
+    """
+    from langgraph.graph import END
+    from langgraph.types import Command
+
+    need = state.get("information_need")
+    hops = state.get("routing_hops", 0)
+    budget = state.get("routing_budget", 0)
+    if isinstance(hops, bool) or not isinstance(hops, int):
+        hops = 0
+    if isinstance(budget, bool) or not isinstance(budget, int):
+        budget = 0
+
+    answerer = asker = resume = None
+    ask: Any = None
+    if isinstance(need, dict):
+        answerer = _routable(need.get("from_phase"))
+        asker = _routable(need.get("asked_by"))
+        resume = _routable(need.get("resume_to"))
+        ask = need.get("ask")
+    well_formed = (
+        answerer is not None
+        and resume is not None
+        and isinstance(ask, str)
+        and bool(ask.strip())
+        and answerer != resume
+    )
+
+    if well_formed and hops < budget:
+        entry = {
+            "node": "router",
+            "event": "routing_hop",
+            "asked_by": asker,
+            "answered_by": answerer,
+            "resume_to": resume,
+            "reason": ask,
+            "hop": hops + 1,
+            "routing_budget": budget,
+        }
+        return Command(
+            goto=answerer,
+            update={"routing_hops": hops + 1, "history": [entry]},
+        )
+
+    reason = "routing budget exhausted" if well_formed else "malformed information_need"
+    entry = {
+        "node": "router",
+        "event": "routing_refused",
+        "reason": reason,
+        "asked_by": asker,
+        "answered_by": answerer,
+        "resume_to": resume,
+        "routing_hops": hops,
+        "routing_budget": budget,
+    }
+    # A refusal counts as a hop too, so an asker that keeps re-declaring a refused need
+    # cannot loop forever: past the refusal allowance the run ends with an error.
+    update: dict[str, Any] = {
+        "information_need": None,
+        "routing_hops": hops + 1,
+        "history": [entry],
+    }
+    if resume is None:
+        update["error"] = f"router could not resume: {reason}"
+        return Command(goto=END, update=update)
+    if hops >= budget + _REFUSAL_ALLOWANCE:
+        update["error"] = f"router stopped a repeated information_need: {reason}"
+        return Command(goto=END, update=update)
+    return Command(goto=resume, update=update)
+
+
+def _router(state):
+    """Dispatch to the module-level ``router`` resolved at call time (see ``_route_after_eval``).
+
+    Intentionally un-annotated so LangGraph's input-schema inference stays inert.
+    """
+    return globals()["router"](state)
+
+
 # Phases after which the run pauses for researcher approval (Requirement 20.1).
-_DEFAULT_INTERRUPT_AFTER = ("operationalize", "flow", "environment")
+_DEFAULT_INTERRUPT_AFTER = ("intel", "operationalize", "flow", "environment")
 
 
 def build_graph(
@@ -867,7 +1005,7 @@ def build_graph(
             The ``execute`` node does NOT receive it: it opens its own session so a
             failure there cannot poison the transaction the run owns.
         interrupt_after: Nodes after which the graph pauses for researcher approval
-            (default ``["operationalize", "flow", "environment"]``). A paused run is
+            (default ``["intel", "operationalize", "flow", "environment"]``). A paused run is
             resumed with ``graph.invoke(None, config)``.
 
     Returns:
@@ -878,7 +1016,7 @@ def build_graph(
 
     from langgraph.graph import END, START, StateGraph
 
-    from app.services.ai.agents import env_agent, evaluator, flow_agent, op_agent
+    from app.services.ai.agents import env_agent, evaluator, flow_agent, intel_agent, op_agent
     from app.services.ai.state import AgentState
 
     pause_after = (
@@ -901,6 +1039,56 @@ def build_graph(
 
         return wrapper
 
+    def _hop_aware(name: str, next_node: str, fn: Any) -> Any:
+        """Let a phase node declare an ``information_need`` and hop via ``Command``.
+
+        A node with a static edge that also returns a ``Command`` would run both
+        targets, so the nodes wrapped here have NO static outgoing edge: the wrapper
+        always returns a ``Command`` whose ``goto`` is the single next node.
+
+        * The phase's delta sets ``information_need`` -> ``goto="router"`` (a missing
+          ``asked_by``/``resume_to`` defaults to this phase; a non-dict need is wrapped).
+        * The phase ran as a callout (the pending need names it as ``from_phase``) ->
+          clear the need and ``goto`` the need's ``resume_to``.
+        * Otherwise -> ``goto=next_node``, the same node the static edge used, so a
+          run without an ``information_need`` follows the unchanged linear path.
+        """
+        from langgraph.types import Command
+
+        @wraps(fn)
+        def wrapper(state: AgentState) -> Any:
+            delta = fn(state)
+            if isinstance(delta, Command):
+                return delta
+            update: dict = dict(delta) if isinstance(delta, dict) else {}
+            need = update.get("information_need")
+            if need:
+                # Fail closed on a malformed need: fill the asker and resume target so
+                # the router refuses it and resumes this phase (Requirement 6.8).
+                if isinstance(need, dict):
+                    need = dict(need)
+                    need.setdefault("asked_by", name)
+                    need.setdefault("resume_to", name)
+                    if need["asked_by"] is None:
+                        need["asked_by"] = name
+                    if need["resume_to"] is None:
+                        need["resume_to"] = name
+                else:
+                    need = {"asked_by": name, "resume_to": name}
+                update["information_need"] = need
+                return Command(update=update, goto="router")
+            pending = state.get("information_need")
+            if isinstance(pending, dict) and _routable(pending.get("from_phase")) == name:
+                resume = _routable(pending.get("resume_to"))
+                if resume is not None and resume != name:
+                    update["information_need"] = None
+                    return Command(update=update, goto=resume)
+            return Command(update=update, goto=next_node)
+
+        return wrapper
+
+    gap_targets = ("intel", "operationalize", "flow", "environment", "execute", "router")
+
     g = StateGraph(AgentState)
 
     # Bind the request-scoped Session into the nodes that assemble the Agent_Input
@@ -911,22 +1099,54 @@ def build_graph(
     g.add_node(
         "orchestrate", _tag_failure("orchestrate", partial(orchestrate_node, session=session))
     )
-    g.add_node("flow", _tag_failure("flow", partial(flow_agent.node, session=session)))
     g.add_node(
-        "operationalize", _tag_failure("operationalize", partial(op_agent.node, session=session))
+        "intel",
+        _hop_aware(
+            "intel",
+            "operationalize",
+            _tag_failure("intel", partial(intel_agent.node, session=session)),
+        ),
+        destinations=gap_targets,
     )
-    g.add_node("environment", _tag_failure("environment", env_agent.node))
+    g.add_node(
+        "flow",
+        _hop_aware(
+            "flow", "environment", _tag_failure("flow", partial(flow_agent.node, session=session))
+        ),
+        destinations=gap_targets,
+    )
+    g.add_node(
+        "operationalize",
+        _hop_aware(
+            "operationalize",
+            "flow",
+            _tag_failure("operationalize", partial(op_agent.node, session=session)),
+        ),
+        destinations=gap_targets,
+    )
+    g.add_node(
+        "environment",
+        _hop_aware("environment", "execute", _tag_failure("environment", env_agent.node)),
+        destinations=gap_targets,
+    )
     # No session is bound: ``execute_node`` opens its own (``owns_session``), so a
     # failure while executing cannot invalidate the run-wide transaction.
     g.add_node("execute", _tag_failure("execute", partial(execute_node)))
     g.add_node("evaluate", _tag_failure("evaluate", evaluator.node))
+    # Reached only via ``Command(goto="router")`` from a phase that set
+    # ``information_need``; it has no static edges, so the default path is unchanged.
+    g.add_node(
+        "router",
+        _tag_failure("router", _router),
+        destinations=("intel", "operationalize", "flow", "environment", END),
+    )
 
     # Linear edges: each phase has exactly one outgoing edge in sequence.
     g.add_edge(START, "orchestrate")
-    g.add_edge("orchestrate", "operationalize")
-    g.add_edge("operationalize", "flow")
-    g.add_edge("flow", "environment")
-    g.add_edge("environment", "execute")
+    # intel/operationalize/flow/environment have no static edge: ``_hop_aware`` returns
+    # a ``Command`` whose ``goto`` is the next phase (intel -> operationalize -> flow ->
+    # environment -> execute) or ``router`` when the phase declared an information need.
+    g.add_edge("orchestrate", "intel")
     g.add_edge("execute", "evaluate")
 
     # Conditional edge after evaluate: the improvement loop. The router is

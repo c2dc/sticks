@@ -18,9 +18,12 @@ Order of enforcement (faithful to the design sequence diagram)
    commands are validated with the injected ``validate_abilities``. If any
    command reaches an external destination, the Operation is **refused** and does
    not start (no Caldera call, no execution).
-3. **Container isolation (Req. 6.3, 6.4 — Property 2).** Each target container is
-   inspected (read-only) with the injected isolation verifier. If any target
-   container is not isolated, the Operation is **aborted** and does not start.
+3. **Run isolation (Req. 6.3, 6.4 — Property 2; dynamic-target Req. 10.9).** The
+   isolation pre-flight runs through the ``SafetyGate`` with the Run id: a fresh
+   ``OPERATION_PREFLIGHT`` snapshot of the Docker Engine, judged by
+   ``check_isolation`` over the union of the expected and the discovered targets and
+   networks. An unreadable Engine, an unknown Run or any unisolated target is
+   "not isolated" and the Operation is **aborted** and does not start.
 4. **Caldera availability (Req. 4.6).** ``CalderaClient.ensure_available`` must
    confirm Caldera answers within 10s; otherwise the Operation is **not started**
    (the raised :class:`CalderaUnavailable` is mapped to HTTP 503 upstream).
@@ -56,10 +59,12 @@ fully mocked:
 * ``caldera`` — a :class:`CalderaClient` (real or MockTransport-backed).
 * ``containment_validator`` — the destination validator function (defaults to
   :func:`app.services.containment.validate_abilities`).
-* ``isolation_inspector`` — a read-only container inspector; when omitted the
-  runner uses :func:`app.services.containment.inspect_isolation` with the
-  injected inspector (``None`` only in production, where a real read-only Docker
-  adapter is built lazily).
+* ``isolation_verifier`` — ``(run_id) -> IsolationResult``; when omitted the runner
+  uses :class:`GateIsolationPreflight` (the ``SafetyGate`` over the live Docker
+  Engine, built lazily). Tests inject a fake so no daemon is touched.
+* ``address_resolver_factory`` — ``(run_id) -> AddressResolver`` used to name the
+  target of each destination. By default it is built from the Run's live snapshot
+  when the default verifier is used, and knows only the attackers otherwise.
 * ``audit_logger`` — an :class:`AuditLogger` bound to the same session.
 
 The runner performs pure orchestration; the actual command execution belongs to
@@ -92,11 +97,12 @@ from app.services.caldera.client import (
     OperationStateResult,
 )
 from app.services.containment import (
-    ContainerInspector,
+    AddressResolver,
+    ContainerIsolationVerdict,
     IsolationResult,
-    inspect_isolation,
     preview_abilities,
 )
+from app.services.containment.preview import MappingAddressResolver
 from app.services.containment.subnet_validator import (
     OperationContainmentReport,
     validate_abilities,
@@ -109,9 +115,13 @@ logger = logging.getLogger(__name__)
 # ``validate_abilities`` by default.
 ContainmentValidator = Callable[[Sequence[object]], OperationContainmentReport]
 
-# Type of the injected isolation verifier (task 4.4). It receives the list of
-# target container names and an optional inspector, returning an IsolationResult.
-IsolationVerifier = Callable[[list[str], ContainerInspector | None], IsolationResult]
+# Type of the injected isolation verifier. It receives the Run id and returns the
+# IsolationResult of a fresh snapshot (the dynamic-target model verifies the whole Run,
+# not a list of container names).
+IsolationVerifier = Callable[[int], IsolationResult]
+
+# Type of the injected resolver factory: Run id -> resolver of destination addresses.
+AddressResolverFactory = Callable[[int], AddressResolver]
 
 # Injection seams for the incremental collection loop (task 3.1). ``Clock``
 # returns a monotonically increasing time in seconds (used to measure the
@@ -120,6 +130,48 @@ IsolationVerifier = Callable[[list[str], ContainerInspector | None], IsolationRe
 # tests so the loop runs deterministically without touching the real clock.
 Clock = Callable[[], float]
 Sleeper = Callable[[float], None]
+
+
+class GateIsolationPreflight:
+    """Default isolation verifier: the ``SafetyGate`` over the live Docker Engine.
+
+    :meth:`verify` takes a fresh ``OPERATION_PREFLIGHT`` snapshot of the Run and judges
+    it with ``check_isolation`` (through ``TopologyService.preflight``). Nothing is
+    cached between calls (Req. 10.1). :meth:`resolver` returns an address resolver
+    built from the members of the most recent snapshot, so a leased target address
+    resolves to its real container name.
+
+    The environment package is imported lazily: it imports the operation package, so a
+    module-level import would create a cycle.
+    """
+
+    def __init__(self) -> None:
+        self._owners: dict[int, dict[str, str]] = {}
+
+    def verify(self, run_id: int) -> IsolationResult:
+        from app.services.environment.topology_service import TopologyService
+
+        outcome = TopologyService().preflight(run_id)
+        self._owners[run_id] = outcome.address_owners
+        return outcome.isolation
+
+    def resolver(self, run_id: int) -> AddressResolver:
+        return MappingAddressResolver(self._owners.get(run_id, {}))
+
+
+def _no_run_isolation() -> IsolationResult:
+    """Fail-closed verdict for an operation that was not tied to a Run."""
+    return IsolationResult(
+        passed=False,
+        verdicts=(
+            ContainerIsolationVerdict(
+                container="run-unknown",
+                isolated=False,
+                reasons=("no run id: isolation cannot be verified",),
+                unverifiable=True,
+            ),
+        ),
+    )
 
 
 def _utcnow() -> dt.datetime:
@@ -287,8 +339,8 @@ class OperationRunner:
         caldera: CalderaClient,
         audit_logger: AuditLogger,
         containment_validator: ContainmentValidator = validate_abilities,
-        isolation_verifier: IsolationVerifier = inspect_isolation,
-        isolation_inspector: ContainerInspector | None = None,
+        isolation_verifier: IsolationVerifier | None = None,
+        address_resolver_factory: AddressResolverFactory | None = None,
         collection_interval: float | None = None,
         collection_timeout: float | None = None,
         isolation_recheck_interval: float | None = None,
@@ -307,12 +359,12 @@ class OperationRunner:
                 records one :class:`AuditLogEntry` per executed command (Req. 6.8).
             containment_validator: The destination-containment validator (task
                 4.2). Defaults to :func:`validate_abilities`. Injected in tests.
-            isolation_verifier: The isolation verifier (task 4.4). Defaults to
-                :func:`inspect_isolation`. Injected in tests.
-            isolation_inspector: Optional read-only container inspector passed to
-                ``isolation_verifier``. In production this is ``None`` and the
-                default verifier lazily builds a real read-only Docker adapter;
-                tests inject a fake inspector so no daemon is touched.
+            isolation_verifier: ``(run_id) -> IsolationResult``. Defaults to
+                :class:`GateIsolationPreflight` (``SafetyGate.snapshot`` with
+                ``OPERATION_PREFLIGHT`` and ``check_isolation``). Injected in tests.
+            address_resolver_factory: ``(run_id) -> AddressResolver``. Defaults to the
+                resolver of the default verifier's snapshot, or to an attacker-only
+                resolver when ``isolation_verifier`` is injected.
             collection_interval: Seconds between polls in the incremental
                 collection loop (task 3.5). Clamped to the inclusive range
                 1..10 where it is consumed (Req. 3.1). When omitted it defaults to
@@ -336,8 +388,13 @@ class OperationRunner:
         self._caldera = caldera
         self._audit = audit_logger
         self._validate_containment = containment_validator
+        if isolation_verifier is None:
+            preflight = GateIsolationPreflight()
+            isolation_verifier = preflight.verify
+            if address_resolver_factory is None:
+                address_resolver_factory = preflight.resolver
         self._verify_isolation = isolation_verifier
-        self._inspector = isolation_inspector
+        self._resolver_factory = address_resolver_factory
 
         # Resolve collection defaults from settings so the runner's defaults stay
         # a single source of truth with ``app/core/config.py`` (Req. 3.1). The
@@ -375,7 +432,7 @@ class OperationRunner:
         adversary_id: str,
         confirmed: bool,
         operation_name: str | None = None,
-        target_containers: Sequence[str] | None = None,
+        run_id: int | None = None,
         adversary_payload: object | None = None,
     ) -> OperationRunResult:
         """Run one emulation, gating on confirmation + pre-flight, then aggregate.
@@ -396,9 +453,9 @@ class OperationRunner:
                 iff this is exactly ``True`` (Req. 6.6, 6.7).
             operation_name: Optional Caldera Operation name; a stable default is
                 derived from ``campaign_id`` when omitted.
-            target_containers: The container names whose isolation is verified in
-                the pre-flight. When omitted, they are derived from the Abilities'
-                internal destinations via the preview resolver.
+            run_id: The Run (``agent_runs.id``) whose lab is attacked. The isolation
+                pre-flight verifies that Run through the Safety_Gate; without it the
+                pre-flight is "not isolated" and nothing starts (Req. 10.9).
 
         Returns:
             An :class:`OperationRunResult` with the final state, the aggregate
@@ -433,14 +490,9 @@ class OperationRunner:
                 ),
             )
 
-        # --- Gate 3: container isolation (Req. 6.3, 6.4 — Property 2) --------
-        containers = (
-            list(target_containers)
-            if target_containers is not None
-            else self._derive_target_containers(abilities)
-        )
-        isolation = self._verify_isolation(containers, self._inspector)
-        if not isolation.passed:
+        # --- Gate 3: Run isolation (Req. 6.3, 6.4, 10.9 — Property 2) ---------
+        isolation = self._verify_isolation(run_id) if run_id is not None else _no_run_isolation()
+        if run_id is None or not isolation.passed:
             return OperationRunResult(
                 outcome=RunOutcome.ISOLATION_FAILED,
                 state=OperationState.NOT_STARTED,
@@ -456,9 +508,9 @@ class OperationRunner:
         # leaves the state untouched (nothing started).
         self._caldera.ensure_available()
 
-        # All gates passed — start and conduct the Operation. ``containers`` (the
-        # same target list gate 3 verified) is threaded into execution so the
-        # loop can re-verify isolation periodically during the run (Req. 6.3).
+        # All gates passed — start and conduct the Operation. ``run_id`` is threaded
+        # into execution so the loop can re-verify the Run's isolation periodically
+        # during the run (Req. 6.3).
         return self._execute(
             campaign_id=campaign_id,
             abilities=abilities,
@@ -466,7 +518,7 @@ class OperationRunner:
             operation_name=operation_name,
             containment=containment,
             isolation=isolation,
-            containers=containers,
+            run_id=run_id,
             adversary_payload=adversary_payload,
         )
 
@@ -481,7 +533,7 @@ class OperationRunner:
         operation_name: str | None,
         containment: OperationContainmentReport,
         isolation: IsolationResult,
-        containers: Sequence[str],
+        run_id: int,
         adversary_payload: object | None = None,
     ) -> OperationRunResult:
         """Create the Caldera Operation, run the loop and aggregate results.
@@ -535,14 +587,14 @@ class OperationRunner:
             # loop that reconciles the persisted ``AbilityResult`` rows on every
             # poll (Req. 3.1/3.2/3.3). ``started_at`` anchors the timeout to the
             # Operation start, matching the design.
-            target_label = self._primary_target_label(abilities, isolation)
+            target_label = self._primary_target_label(abilities, isolation, run_id)
             started_at = self._clock()
             collection = self._collect_until_terminal(
                 operation_id=operation.id,
                 started_at=started_at,
                 caldera_operation_id=created.operation_id,
                 target_label=target_label,
-                containers=list(containers),
+                run_id=run_id,
             )
         except BaseException:
             self._abort_stuck_operation(operation.id, caldera_operation_id)
@@ -650,7 +702,7 @@ class OperationRunner:
         started_at: float,
         caldera_operation_id: str,
         target_label: str,
-        containers: list[str],
+        run_id: int,
     ) -> _CollectionResult:
         """Poll + reconcile until a terminal state or the collection timeout.
 
@@ -671,7 +723,7 @@ class OperationRunner:
           seconds via the injected ``sleeper`` (Req. 3.1).
         * On every iteration, if at least ``isolation_recheck_interval`` seconds
           (clamped to ≤ 30s — Req. 6.3) have elapsed since the last isolation
-          check, it re-verifies the target ``containers`` with
+          check, it re-verifies the Run's isolation with a fresh snapshot through
           ``self._verify_isolation``. If isolation stopped passing it **stops the
           loop immediately with no further commands**, preserves the partials
           reconciled so far and reports ``isolation_broken=True`` with the failing
@@ -693,9 +745,8 @@ class OperationRunner:
                 collection began; the timeout is measured from here.
             caldera_operation_id: The Caldera operation id to poll.
             target_label: The human-readable target label applied to each row.
-            containers: The target container names re-verified for isolation on
-                each iteration (the same list gate 3 verified). Threaded from
-                ``run`` so the loop re-checks exactly the containers under attack.
+            run_id: The Run whose isolation is re-verified on each iteration (the same
+                Run gate 3 verified). Threaded from ``run``.
 
         Returns:
             A :class:`_CollectionResult` with the final per-Ability view, the
@@ -724,7 +775,7 @@ class OperationRunner:
             # pre-flight already proved isolation at ``started_at``; here we only
             # re-check once the interval has elapsed since the last check.
             if self._clock() - last_isolation_check >= recheck_interval:
-                isolation = self._verify_isolation(containers, self._inspector)
+                isolation = self._verify_isolation(run_id)
                 last_isolation_check = self._clock()
                 if not isolation.passed:
                     # Isolation broke mid-run: interrupt with no further commands,
@@ -1045,46 +1096,22 @@ class OperationRunner:
         """
         return build_caldera_ability_payloads(abilities)
 
-    def _derive_target_containers(self, abilities: Sequence[object]) -> list[str]:
-        """Derive the distinct internal target containers from the Abilities.
-
-        Reuses the preview resolver (task 4.6) to map each internal destination
-        IP to its lab container, so the isolation pre-flight checks exactly the
-        containers the commands actually target. Order is first-seen; external or
-        unresolved destinations contribute nothing here (they are already handled
-        by the destination containment gate).
-        """
-        # Lazy import to avoid the environment<->operation module import cycle:
-        # topology_builder.HOST_CONTAINERS maps the logical host label
-        # (e.g. "nginx", "db") to the real lab container_name the Docker Engine
-        # knows (e.g. "sticks-nginx-target"), so the read-only isolation
-        # pre-flight inspects the actual running containers.
-        from app.services.environment.topology_builder import HOST_CONTAINERS
-
-        preview = preview_abilities(abilities)
-        seen: set[str] = set()
-        ordered: list[str] = []
-        for command in preview.commands:
-            for container in command.target_containers:
-                resolved = HOST_CONTAINERS.get(container, container)
-                if resolved not in seen:
-                    seen.add(resolved)
-                    ordered.append(resolved)
-        return ordered
-
     def _primary_target_label(
         self,
         abilities: Sequence[object],
         isolation: IsolationResult,
+        run_id: int,
     ) -> str:
         """Pick a human-readable target label for the audit ``target_container``.
 
         Prefers the first resolved internal destination label from the preview
-        (e.g. ``"nginx (192.168.20.30)"``, matching the design's audit convention).
+        (e.g. ``"sticks-target-r7-web (172.20.3.100)"``, matching the audit convention).
+        Destination addresses are resolved against the Run's snapshot.
         Falls back to the first verified container name, then to a neutral local
         label so the NOT NULL ``target_container`` is always populated.
         """
-        preview = preview_abilities(abilities)
+        resolver = self._resolver_factory(run_id) if self._resolver_factory is not None else None
+        preview = preview_abilities(abilities, resolver=resolver)
         for command in preview.commands:
             for dest in command.destinations:
                 if not dest.is_external and dest.container is not None:

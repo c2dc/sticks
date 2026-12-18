@@ -217,12 +217,12 @@ def _isolation_scenarios() -> st.SearchStrategy[IsolationScenario]:
 def _make_isolation_verifier(scenario: IsolationScenario):
     """Build an injectable verifier returning ``scenario.result`` verbatim.
 
-    Mirrors :func:`inspect_isolation`'s signature ``(containers, inspector)`` so
-    it drops straight into the runner via ``isolation_verifier=``. Returning the
+    Mirrors the runner's ``(run_id)`` verifier signature so it drops straight into
+    the runner via ``isolation_verifier=``. Returning the
     generated verdict unchanged is what lets us vary the isolation axis freely.
     """
 
-    def _verifier(_containers: list[str], _inspector: object) -> IsolationResult:
+    def _verifier(_run_id: int) -> IsolationResult:
         return scenario.result
 
     return _verifier
@@ -381,7 +381,7 @@ def test_property6_command_fires_iff_confirmed_and_isolated(
             abilities=abilities,
             adversary_id=adversary_id,
             confirmed=confirmed,  # type: ignore[arg-type] -- generated value may be deliberately invalid to prove the fail-closed gate
-            target_containers=list(_TARGET_CONTAINERS),
+            run_id=1,
         )
 
         # --- The biconditional: command fired iff the gate opened. ----------

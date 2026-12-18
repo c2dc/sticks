@@ -7,11 +7,11 @@ shadcn/ui (New York), and i18next (pt-BR default, pt-BR fallback).
 ## Scripts
 
 ```powershell
-npm install      # install dependencies
-npm run dev      # dev server at http://localhost:8080 (proxy /api -> :8010)
-npm run build    # type-check + production build in dist/
-npm run preview  # serve the production build
-npm run lint     # type-check without emitting
+pnpm install      # install dependencies (run at the repository root or here)
+pnpm run dev      # dev server at http://localhost:8000 (proxy /api -> :8010); use the root `pnpm dev` to run backend + frontend together
+pnpm run build    # type-check + production build in dist/
+pnpm run preview  # serve the production build
+pnpm run lint     # type-check without emitting
 ```
 
 ## Structure

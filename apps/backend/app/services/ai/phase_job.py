@@ -7,7 +7,7 @@ session, immediate commit), never through the working session.
 
 Actions (``PhaseAction``):
 
-* ``initial``: orchestrate + operationalize, pauses on ``operationalization``;
+* ``initial``: orchestrate + intel, pauses on ``intel``;
 * ``approve_operationalization``: flow, pauses on ``flow``;
 * ``approve_flow``: environment, pauses on ``environment``;
 * ``approve_environment``: execute + evaluate; ends the run or, when the
@@ -59,6 +59,7 @@ class PhaseAction(StrEnum):
     """What a phase job does; the value is the action name used by the routes."""
 
     INITIAL = "initial"
+    APPROVE_INTEL = "approve_intel"
     APPROVE_OPERATIONALIZATION = "approve_operationalization"
     APPROVE_FLOW = "approve_flow"
     APPROVE_ENVIRONMENT = "approve_environment"
@@ -68,6 +69,7 @@ class PhaseAction(StrEnum):
 # Phase shown as active while the action runs.
 _ACTIVE_PHASE: dict[PhaseAction, str] = {
     PhaseAction.INITIAL: "orchestration",
+    PhaseAction.APPROVE_INTEL: "operationalization",
     PhaseAction.APPROVE_OPERATIONALIZATION: "flow",
     PhaseAction.APPROVE_FLOW: "environment",
     PhaseAction.APPROVE_ENVIRONMENT: "execution",

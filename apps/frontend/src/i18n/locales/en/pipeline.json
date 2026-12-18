@@ -34,6 +34,108 @@
       "techniquesUnit": "techniques"
     }
   },
+  "analysis": {
+    "title": "Data analysis",
+    "subtitle": "Explore a STIX version: overview, rankings and execution analysis.",
+    "back": "Back to home",
+    "versionTitle": "STIX version",
+    "selectPrompt": "Choose a downloaded version to see its analysis.",
+    "selectedVersion": "Analyzed version: v{{version}}",
+    "emulability": {
+      "title": "Execution analysis",
+      "loading": "Loading the execution analysis…",
+      "error": "The execution analysis of this version could not be loaded.",
+      "scope": {
+      "label": "Technique scope",
+      "all": "All active techniques",
+      "used": "Used by campaigns"
+    },
+    "scopeNote": "Scope: all {{total}} active techniques of this version ({{used}} used by campaigns; revoked or deprecated ones are excluded).",
+    "scopeNoteUsed": "Scope: the {{total}} active techniques used by at least one campaign of this version (of {{all}} active; {{excluded}} revoked or deprecated excluded).",
+      "firmwareNote": "ATT&CK Enterprise has no explicit firmware platform; network devices and ESXi are the closest.",
+      "unavailableTitle": "No platform data",
+      "unavailableBody": "This version has no platform data yet, so the execution figures are unavailable.",
+      "shareOfTotal": "{{percent}}% of techniques",
+      "headline": {
+        "container": {
+          "label": "Runs in a container",
+          "hint": "Runs in a Linux container."
+        },
+        "dispensable": {
+          "label": "Dispensable",
+          "hint": "Happen outside the target; no emulation needed."
+        },
+        "vm": {
+          "label": "Would need a VM",
+          "hint": "Need a system that does not run in a container."
+        },
+        "outOfScope": {
+          "label": "Need equipment or cloud",
+          "hint": "Network devices, cloud and hypervisors."
+        }
+      },
+      "categories": {
+        "title": "By target category",
+        "windows_only": "Windows only",
+        "linux_capable": "Linux-capable",
+        "macos_only": "macOS only",
+        "network_devices": "Network devices",
+        "hypervisor_esxi": "Hypervisor / ESXi",
+        "cloud_services": "Cloud services",
+        "pre_attack": "Pre-ATT&CK",
+        "windows_macos": "Windows/macOS, no Linux variant",
+      "other_mixed": "Other platform combinations",
+      "otherCombinationsToggle": "Show combinations ({{count}})",
+      "otherCombinationsNote": "Platform combinations grouped under \"Other platform combinations\".",
+      "otherCombinationsEmpty": "No other combinations."
+      },
+      "reasons": {
+        "title": "By reason",
+        "empty": "No techniques to classify.",
+        "reasonColumn": "Reason",
+        "kindColumn": "Outcome",
+        "countColumn": "Techniques",
+        "blockingToggle": "Show techniques ({{count}})",
+        "linux_platform": "Has a Linux variant",
+        "container_platform": "Has a containers variant",
+        "pre_platform": "Pre-compromise phase (PRE)",
+        "social_engineering": "Social engineering (involves a person)",
+        "off_target_tactic": "Off-target tactic (reconnaissance or resource development)",
+        "windows_only": "Windows only",
+        "macos_only": "macOS only",
+        "network_device": "Network device",
+        "hypervisor": "Hypervisor / ESXi",
+        "cloud_service": "Cloud service",
+        "no_linux_platform": "No Linux platform",
+        "platform_data_missing": "No platform data",
+        "platform_unknown_linux_family": "Unknown platform, family known to run on Linux"
+      },
+      "kinds": {
+        "container": "Container",
+        "dispensable": "Dispensable",
+        "not_container": "Not container"
+      }
+    },
+    "compare": {
+      "title": "Compare versions",
+      "loading": "Loading the comparison…",
+      "error": "The version comparison could not be loaded.",
+      "empty": "No persisted versions.",
+    "scopeHint": "In each cell, the first figure covers all active techniques of the version and the second only those used by campaigns.",
+    "scopeAll": "All active techniques of the version",
+    "scopeUsed": "Techniques used by campaigns",
+    "excluded": "{{count}} revoked or deprecated excluded",
+      "unavailable": "Unavailable",
+      "selected": "selected",
+      "version": "Version",
+      "techniques": "Techniques",
+      "container": "Container",
+      "dispensable": "Dispensable",
+      "vm": "VM",
+      "outOfScope": "Out of scope",
+      "containerShare": "Container share"
+    }
+  },
   "campaign": {
     "listLabel": "Bundle campaigns",
     "selecting": "Selecting…",
@@ -55,9 +157,9 @@
     "count_one": "{{count}} campaign",
     "count_other": "{{count}} campaigns",
     "containerEmulability": {
-      "emulable": "Fully container-emulable — runnable end-to-end",
-      "notEmulable": "Not fully container-emulable — some techniques cannot run in a container",
-      "notEmulableWithTechniques": "Not fully container-emulable — blocking techniques: {{techniques}}"
+      "emulable": "Runs in a container, end to end",
+      "notEmulable": "Some techniques do not run in a container",
+      "notEmulableWithTechniques": "Some techniques do not run in a container: {{techniques}}"
     }
   },
   "input": {
@@ -84,16 +186,15 @@
     "working": "I'm working on it…",
     "finalSummary": "I closed the emulation after {{iterations}} iteration(s).",
     "executionReport": "The offensive emulation ran against the targets and the real result was recorded.",
-    "evaluationRationale": "Evaluator rationale",
     "speech": {
+      "intel": "I researched the software and vulnerabilities used by {{campaign}}. Review the findings, then approve to move on to the commands.",
       "flow": "I generated the attack flow for the techniques of {{campaign}}. Take a look, then approve it or generate another attack flow.",
       "operationalization": "Here are the concrete commands available for each technique of {{campaign}}. Review them, then approve to move on to the attack flow.",
       "environment": "Nice. I designed the isolated environment where {{campaign}} will be emulated safely. Approve to run the emulation.",
-      "execution": "I ran the offensive emulation of {{campaign}} against the targets and recorded the real result.",
       "evaluation": "I evaluated the execution result of {{campaign}}. Here is the evaluator's verdict."
     },
-    "generateFlow": "Generate the attack flow",
     "generateAnotherFlow": "Generate another attack flow",
+    "approveIntel": "Approve Intel",
     "approveOperationalization": "Approve Commands",
     "approveFlow": "Approve Flow",
     "approveEnvironment": "Approve Environment",
@@ -102,6 +203,7 @@
     "stillWorkingHintEnvironment": "Waiting for the lab containers to start and pass their health checks. This phase does not call the language model.",
     "waiting": {
       "elapsed": "{{seconds}}s elapsed",
+      "intel": "Intel agent: reading the software and vulnerabilities in the STIX base and researching versions via the configured language model…",
       "orchestration": "Orchestrator: loading the campaign context and retrieving cross-campaign experience before handing off to the operationalization agent…",
       "operationalization": "Operationalization agent: resolving the Atomic Red Team command parameters via the configured language model…",
       "flow": "Attack flow generation agent: building the technique graph and classifying its provenance via the configured language model…",
@@ -175,8 +277,7 @@
     },
     "coverage": {
       "planned": "Planned coverage: {{coverage}}%",
-      "achieved": "Achieved coverage: {{coverage}}%",
-      "title": "Techniques covered by this run"
+      "achieved": "Achieved coverage: {{coverage}}%"
     },
     "emulability": {
       "planned_emulable": "Planned to be emulated",
@@ -263,6 +364,7 @@
     "phaseName": {
       "ready": "Ready to start",
       "orchestration": "Orchestrator",
+      "intel": "Intel agent",
       "flow": "Attack flow generation agent",
       "operationalization": "Operationalization agent",
       "environment": "Environment agent",
@@ -354,6 +456,56 @@
         "egressLost": "Egress lost",
         "conclusive": "Conclusive",
         "reason": "Reason"
+      },
+      "steps": {
+        "title": "Provisioning steps",
+        "description": "The order in which the environment is built, from the targets to the isolation check.",
+        "items": {
+          "start_containers": "Start the attacker containers",
+          "plan_targets": "Plan the targets",
+          "resolve_image": "Resolve the target image",
+          "inspect_image": "Inspect the image",
+          "decide_preparation": "Decide whether the image needs preparation",
+          "prepare_target": "Prepare the target",
+          "plan_networks": "Plan the networks",
+          "allocate_networks": "Allocate the network subnets",
+          "create_networks": "Create the networks",
+          "allocate_addresses": "Allocate the target addresses",
+          "create_targets": "Create the targets",
+          "bind_addresses": "Bind the addresses to the commands",
+          "wait_health": "Wait for container health",
+          "load_abilities": "Load the abilities into Caldera",
+          "verify_isolation": "Verify the isolation",
+          "build_online": "Build online",
+          "close_egress": "Close the egress",
+          "reisolate": "Isolate again",
+          "verify_egress": "Verify the egress is lost",
+          "setup_offline": "Apply the offline configuration"
+        }
+      },
+      "topology": {
+        "title": "Lab topology",
+        "loading": "Loading the lab topology…",
+        "error": "Could not load the lab topology.",
+        "noHosts": "No hosts to show.",
+        "verification": {
+          "verified": "Verified",
+          "unverifiable": "Unverifiable",
+          "not_applicable": "Not applicable"
+        },
+        "verificationHint": {
+          "verified": "The Docker Engine was read and the isolation was checked on a live snapshot.",
+          "unverifiable": "The Docker Engine could not be read. The planned hosts are shown and isolation is not claimed.",
+          "not_applicable": "This campaign has no Run with targets yet."
+        },
+        "role": {
+          "attacker": "Attacker",
+          "target": "Target"
+        },
+        "source": {
+          "live": "live",
+          "planned": "planned"
+        }
       }
     }
   },

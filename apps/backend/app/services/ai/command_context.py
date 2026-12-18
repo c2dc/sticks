@@ -13,18 +13,19 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from app.services.containment.subnets import (
-    INTERNAL_SUBNET_CIDRS,
-    STATIC_IP_CONTAINERS,
-)
+from app.services.containment.subnets import INTERNAL_SUBNET_CIDRS
+
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from app.services.environment.target_plan import TargetPlan
 
 __all__ = [
     "CandidateContext",
     "build_agent_command_context",
     "render_campaign_facts",
     "render_candidates",
+    "render_role_tokens",
 ]
 
 
@@ -39,6 +40,8 @@ class CandidateContext:
     # name -> {"description", "type", "default"} or ``None`` when only the
     # placeholder name is known (similarity candidates).
     arguments: dict[str, dict[str, Any] | None] = field(default_factory=dict)
+    # ``atomic_red_team`` | ``threat_intel`` | ``agent_generated`` | ``None``.
+    source: str | None = None
 
 
 def build_agent_command_context(pool: list[dict[str, Any]]) -> list[CandidateContext]:
@@ -66,6 +69,7 @@ def build_agent_command_context(pool: list[dict[str, Any]]) -> list[CandidateCon
                 platform=entry.get("platform"),
                 executor=entry.get("name"),
                 arguments=arguments,
+                source=entry.get("source") if isinstance(entry.get("source"), str) else None,
             )
         )
     return candidates
@@ -78,7 +82,9 @@ def render_candidates(candidates: list[CandidateContext]) -> str:
         lines = [
             f"Candidate {index} "
             f"(platform: {candidate.platform or 'unknown'}, "
-            f"executor: {candidate.executor or 'unknown'})",
+            f"executor: {candidate.executor or 'unknown'}"
+            + (f", source: {candidate.source}" if candidate.source else "")
+            + ")",
             "template:",
             candidate.template,
         ]
@@ -99,18 +105,22 @@ def render_campaign_facts(
     campaign: str | None,
     flow_name: str | None,
     nodes: list[dict[str, Any]],
+    plan: TargetPlan | None = None,
 ) -> str:
     """Render only the environment facts known when operationalizing.
 
     These are the campaign slug and flow name, the flow nodes, and the lab
     containment rules (internal subnets and the fixed container addresses). No
-    other topology is invented here; the environment phase owns the rest.
+    other topology is invented here; the environment phase owns the rest. With a
+    ``plan``, the role tokens of its Target_Roles are listed symbolically, never with
+    an address: those addresses are leased later.
     """
     lines = [
         f"Campaign: {campaign or 'unknown'}",
         f"Flow: {flow_name or 'unknown'}",
-        "Flow nodes:",
     ]
+    if nodes:
+        lines.append("Flow nodes:")
     for node in nodes:
         lines.append(
             f"- {node.get('technique_id') or '?'} "
@@ -121,9 +131,48 @@ def render_campaign_facts(
         "Containment rules: every destination must be an IPv4 literal in one of "
         "these internal subnets: " + ", ".join(INTERNAL_SUBNET_CIDRS) + "."
     )
+    # Lazy import: the environment package imports ``app.services.ai`` modules.
+    from app.services.environment.lab_topology import ATTACKER_STATIC_IPS
+
     lines.append(
         "Known lab containers by address: "
-        + ", ".join(f"{ip}={name}" for ip, name in STATIC_IP_CONTAINERS.items())
+        + ", ".join(f"{ip}={name}" for ip, name in ATTACKER_STATIC_IPS.items())
         + "."
     )
+    if plan is not None:
+        role_text = render_role_tokens(plan)
+        if role_text:
+            lines.append(role_text)
     return "\n".join(lines)
+
+
+def render_role_tokens(plan: TargetPlan) -> str:
+    """List the role tokens per role and network, symbolic (no address).
+
+    The primary form is ``{{TARGET_<ROLE>_IP}}``. A role that is a member of several
+    networks also gets one long form per network. Alias spellings are valid but not shown.
+    Returns an empty string when the plan has no role that belongs to a network.
+    """
+    from app.services.environment.target_plan import token_spelling
+
+    lines: list[str] = []
+    for spec in sorted(plan.specs, key=lambda s: s.role_key):
+        networks = sorted(
+            (n for n in plan.networks if spec.role_key in n.member_roles),
+            key=lambda n: (n.depth, n.network_key),
+        )
+        if not networks:
+            continue
+        forms = [f"{token_spelling(spec.role_key)} (network {networks[0].network_key})"]
+        if len(networks) > 1:
+            forms.extend(
+                f"{token_spelling(spec.role_key, n.network_key)} (network {n.network_key})"
+                for n in networks
+            )
+        lines.append(f"- role {spec.role_key}: " + ", ".join(forms))
+    if not lines:
+        return ""
+    return (
+        "Target role tokens (symbolic, the address is assigned later; write the token, "
+        "never an IP, and use only the tokens listed here):\n" + "\n".join(lines)
+    )

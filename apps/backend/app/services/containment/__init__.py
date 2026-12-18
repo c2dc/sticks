@@ -36,6 +36,12 @@ from app.services.containment.command_parser import (
     extract_destinations,
     parse_command,
 )
+from app.services.containment.docker_engine_query import (
+    DockerEngineQuery,
+    DockerObjectNotFound,
+    DockerSdkEngineQuery,
+    DockerUnavailable,
+)
 from app.services.containment.isolation import (
     ContainerInspector,
     ContainerIsolationVerdict,
@@ -61,6 +67,7 @@ from app.services.containment.isolation_gate import (
 from app.services.containment.preview import (
     DEFAULT_LOCAL_TARGET,
     AbilityPreview,
+    AddressResolver,
     CommandPreview,
     EmulationPreview,
     PreviewDestination,
@@ -73,7 +80,6 @@ from app.services.containment.preview import (
 from app.services.containment.subnets import (
     INTERNAL_NETWORK_SUBNETS,
     INTERNAL_SUBNET_CIDRS,
-    STATIC_IP_CONTAINERS,
     all_internal,
     container_for_ip,
     is_internal_ip,
@@ -85,9 +91,9 @@ __all__ = [
     # subnets (task 4.2 constants source)
     "INTERNAL_NETWORK_SUBNETS",
     "INTERNAL_SUBNET_CIDRS",
-    "STATIC_IP_CONTAINERS",
     # preview (task 4.6)
     "AbilityPreview",
+    "AddressResolver",
     # command_parser (task 4.1)
     "CommandDestinations",
     "CommandPreview",
@@ -98,7 +104,11 @@ __all__ = [
     "ContainerNotFound",
     "Destination",
     "DestinationKind",
+    "DockerEngineQuery",
+    "DockerObjectNotFound",
+    "DockerSdkEngineQuery",
     "DockerSdkInspector",
+    "DockerUnavailable",
     "EmulationPreview",
     # isolation_gate (task 9.1) — Network_Boundary between environment & execution
     "IsolationAuditSink",

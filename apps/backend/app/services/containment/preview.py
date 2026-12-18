@@ -26,12 +26,11 @@ Scope boundary (important):
 
 Container resolution
 --------------------
-Each internal destination IP is mapped to the container it targets using the
-compose static-IP layout (``STATIC_IP_CONTAINERS`` in :mod:`.subnets`):
-
-- 192.168.10.10 = caldera, 192.168.10.20 = kali
-- 192.168.20.20 = kali,    192.168.20.30 = nginx
-- 192.168.30.30 = nginx,   192.168.30.40 = db
+Each internal destination IP is mapped to the container it targets by an
+:class:`AddressResolver`. The default resolver knows only the Fixed_Attackers
+(``caldera`` and ``kali``, from the Lab_Range_Settings). Target addresses are leased
+per Run, so the runner passes a :class:`MappingAddressResolver` built from the
+members of the Run's live snapshot.
 
 An external destination has no lab container (``container=None``) and is flagged
 via :attr:`PreviewDestination.is_external`. A command with **no destination**
@@ -45,8 +44,9 @@ _Requirements: 6.5_
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from typing import Protocol
 
 from app.services.containment.command_parser import (
     CommandDestinations,
@@ -61,6 +61,39 @@ from app.services.containment.subnet_validator import (
     validate_command_destinations,
 )
 from app.services.containment.subnets import container_for_ip
+
+
+class AddressResolver(Protocol):
+    """Maps an IPv4 literal to the lab container that owns it, or ``None``.
+
+    Structural: ``environment.lab_topology.AddressResolver`` and its attacker
+    implementation satisfy it as well.
+    """
+
+    def container_for_ip(self, address: str) -> str | None: ...
+
+
+class _AttackerResolver:
+    """Answers only for the Fixed_Attackers (the default when no resolver is given)."""
+
+    def container_for_ip(self, address: str) -> str | None:
+        return container_for_ip(address)
+
+
+class MappingAddressResolver:
+    """Resolver over an ``address -> container name`` mapping, attackers as the fallback.
+
+    The runner builds the mapping from the members of the Run's live snapshot, so a
+    target address resolves to its real container name. An address that is in neither
+    the mapping nor the attacker set resolves to ``None`` (never guessed).
+    """
+
+    def __init__(self, owners: Mapping[str, str]) -> None:
+        self._owners = dict(owners)
+
+    def container_for_ip(self, address: str) -> str | None:
+        return self._owners.get(address) or container_for_ip(address)
+
 
 #: Label used as the target of a purely local command (no outbound destination).
 #: The concrete executing container is chosen by the caller (the executor's agent
@@ -213,15 +246,17 @@ class EmulationPreview:
 # ---------------------------------------------------------------------------
 
 
-def _preview_destination(classified: ClassifiedDestination) -> PreviewDestination:
+def _preview_destination(
+    classified: ClassifiedDestination, resolver: AddressResolver
+) -> PreviewDestination:
     """Resolve one classified destination to a :class:`PreviewDestination`.
 
-    Internal destinations are resolved to their static lab container via
-    :func:`container_for_ip`; external ones carry no container.
+    Internal destinations are resolved to their lab container by ``resolver``;
+    external ones carry no container.
     """
     dest: Destination = classified.destination
     container = (
-        container_for_ip(dest.value)
+        resolver.container_for_ip(dest.value)
         if classified.classification is DestinationClass.INTERNAL
         else None
     )
@@ -237,9 +272,10 @@ def _preview_command(
     classification: CommandClassification,
     *,
     local_target: str | None,
+    resolver: AddressResolver,
 ) -> CommandPreview:
     """Turn one task-4.2 :class:`CommandClassification` into a command preview."""
-    destinations = [_preview_destination(c) for c in classification.classified]
+    destinations = [_preview_destination(c, resolver) for c in classification.classified]
     return CommandPreview(
         command=classification.command,
         destinations=destinations,
@@ -252,6 +288,7 @@ def build_ability_preview(
     report: AbilityContainmentReport,
     *,
     local_target: str | None = None,
+    resolver: AddressResolver | None = None,
 ) -> AbilityPreview:
     """Build an :class:`AbilityPreview` from a task-4.2 containment report.
 
@@ -262,11 +299,16 @@ def build_ability_preview(
         report: The :class:`AbilityContainmentReport` from task 4.2.
         local_target: Optional executing-container context to display for purely
             local commands (defaults to :data:`DEFAULT_LOCAL_TARGET`).
+        resolver: Maps a destination address to its container. Defaults to a
+            resolver that knows only the Fixed_Attackers.
 
     Returns:
         An :class:`AbilityPreview` with a per-command, per-destination breakdown.
     """
-    commands = [_preview_command(cmd, local_target=local_target) for cmd in report.commands]
+    active = resolver or _AttackerResolver()
+    commands = [
+        _preview_command(cmd, local_target=local_target, resolver=active) for cmd in report.commands
+    ]
     return AbilityPreview(
         ability_id=report.ability_id,
         ability_name=report.ability_name,
@@ -285,6 +327,7 @@ def preview_command_destinations(
     ability_id: str | None = None,
     ability_name: str | None = None,
     local_target: str | None = None,
+    resolver: AddressResolver | None = None,
 ) -> AbilityPreview:
     """Preview a batch of already-parsed commands for a single Ability.
 
@@ -297,6 +340,7 @@ def preview_command_destinations(
         ability_id: Optional Ability identifier for the preview.
         ability_name: Optional Ability name for the preview.
         local_target: Optional context label for purely local commands.
+        resolver: Optional :class:`AddressResolver` for the destination containers.
 
     Returns:
         An :class:`AbilityPreview`.
@@ -304,7 +348,7 @@ def preview_command_destinations(
     report = validate_command_destinations(
         command_destinations, ability_id=ability_id, ability_name=ability_name
     )
-    return build_ability_preview(report, local_target=local_target)
+    return build_ability_preview(report, local_target=local_target, resolver=resolver)
 
 
 def preview_commands(
@@ -313,6 +357,7 @@ def preview_commands(
     ability_id: str | None = None,
     ability_name: str | None = None,
     local_target: str | None = None,
+    resolver: AddressResolver | None = None,
 ) -> AbilityPreview:
     """Parse, classify and preview raw command strings for a single Ability.
 
@@ -321,6 +366,7 @@ def preview_commands(
         ability_id: Optional Ability identifier for the preview.
         ability_name: Optional Ability name for the preview.
         local_target: Optional context label for purely local commands.
+        resolver: Optional :class:`AddressResolver` for the destination containers.
 
     Returns:
         An :class:`AbilityPreview` for the Ability's commands.
@@ -331,6 +377,7 @@ def preview_commands(
         ability_id=ability_id,
         ability_name=ability_name,
         local_target=local_target,
+        resolver=resolver,
     )
 
 
@@ -370,6 +417,7 @@ def preview_ability(
     ability: object,
     *,
     local_target: str | None = None,
+    resolver: AddressResolver | None = None,
 ) -> AbilityPreview:
     """Preview all executor commands of a single Ability.
 
@@ -378,6 +426,7 @@ def preview_ability(
             curated ability, or any duck-typed equivalent exposing
             ``ability_id``, ``name`` and ``executors``.
         local_target: Optional context label for purely local commands.
+        resolver: Optional :class:`AddressResolver` for the destination containers.
 
     Returns:
         An :class:`AbilityPreview` for the Ability.
@@ -389,6 +438,7 @@ def preview_ability(
         ability_id=ability_id if isinstance(ability_id, str) else None,
         ability_name=ability_name if isinstance(ability_name, str) else None,
         local_target=local_target,
+        resolver=resolver,
     )
 
 
@@ -396,6 +446,7 @@ def preview_abilities(
     abilities: Iterable[object],
     *,
     local_target: str | None = None,
+    resolver: AddressResolver | None = None,
 ) -> EmulationPreview:
     """Build the complete emulation preview over every Ability of an Operation.
 
@@ -408,10 +459,15 @@ def preview_abilities(
         abilities: The Abilities to preview (typically an Adversary's set, in
             ``atomic_ordering``).
         local_target: Optional context label for purely local commands.
+        resolver: Optional :class:`AddressResolver`. The runner passes one built from
+            the Run's live snapshot; the default knows only the Fixed_Attackers.
 
     Returns:
         An :class:`EmulationPreview` aggregating one :class:`AbilityPreview` per
         Ability.
     """
-    previews = [preview_ability(ability, local_target=local_target) for ability in abilities]
+    previews = [
+        preview_ability(ability, local_target=local_target, resolver=resolver)
+        for ability in abilities
+    ]
     return EmulationPreview(abilities=previews)

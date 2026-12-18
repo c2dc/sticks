@@ -45,10 +45,10 @@ Task scope (15.1 + 15.2): this module implements run **creation**, graph
   so no partial iteration rows are retained on any failure and raising a
   :class:`PersistenceError` reporting the failure (Req. 11.5, 11.6, 11.7, 11.8).
 
-Task 15.3 (this change) adds the **SEPINF-failure / ``FAILED`` handling** and the
+Task 15.3 (this change) adds the **LLM server-failure / ``FAILED`` handling** and the
 **startup seam fallback**:
 
-* ``start``/``resume`` wrap the graph invocation so that when SEPINF is
+* ``start``/``resume`` wrap the graph invocation so that when LLM server is
   unreachable or exceeds the configured read timeout (``LLM_READ_TIMEOUT_SECONDS``), the model returns an error, an
   LLM output cannot be parsed into a valid attack flow/command set after the one repair
   (``FlowGenerationError`` and analogous node errors), or a phase cannot be filled
@@ -86,8 +86,8 @@ if TYPE_CHECKING:  # pragma: no cover - typing only, no runtime import
 logger = logging.getLogger(__name__)
 
 # Default max-iteration guard applied when the caller passes no explicit value
-# and configuration cannot be read; mirrors ``SepinfSettings.max_iterations``
-# (Req. 3.6). The configured value is preferred via :func:`get_sepinf_settings`.
+# and configuration cannot be read; mirrors ``LlmServerSettings.max_iterations``
+# (Req. 3.6). The configured value is preferred via :func:`get_llm_server_settings`.
 _DEFAULT_MAX_ITERATIONS = 3
 
 # Inclusive bounds on the per-run iteration guard (Req. 3.5): a run performs
@@ -98,6 +98,7 @@ _MAX_MAX_ITERATIONS = 100
 # Approvable phase -> ``PhaseAction`` value of the job it starts (the enum lives in
 # ``phase_job``, which imports this module).
 _APPROVE_ACTIONS = {
+    "intel": "approve_intel",
     "operationalization": "approve_operationalization",
     "flow": "approve_flow",
     "environment": "approve_environment",
@@ -147,7 +148,7 @@ class PersistenceError(RuntimeError):
 class RunFailedError(RuntimeError):
     """Raised when the graph invocation fails and the run was marked ``FAILED``.
 
-    Signals Requirement 14.1/14.2/14.4: SEPINF was unreachable or timed out, the
+    Signals Requirement 14.1/14.2/14.4: LLM server was unreachable or timed out, the
     model returned an error, or an LLM output could not be parsed into a valid
     Attack flow/command set after the single permitted repair. Before this error is
     raised the owning ``agent_runs`` row has already been flipped to ``FAILED``
@@ -156,7 +157,8 @@ class RunFailedError(RuntimeError):
     per-iteration persistence is skipped entirely on failure (Req. 14.1, 14.2,
     14.6).
 
-    The exception carries the ``node`` that failed (e.g. ``"flow"``) and the
+    The exception carries the `
+ode`` that failed (e.g. ``"flow"``) and the
     originating ``cause`` so callers (the API layer) can surface an error
     response identifying the failing node without mutating the run further.
     """
@@ -320,6 +322,11 @@ class AgentRunService:
         self._session.commit()
 
         store = self._state_store
+        # Derive the platform and the Technique_Set before the first phase (Req. 4.8, 7.1, 7.6).
+        if not self._select_for_run(run):
+            self._session.expire_all()
+            self._session.refresh(run)
+            return run
         try:
             phase_job.dispatch_phase_job(
                 run.id, phase_job.PhaseAction.INITIAL, session_factory=store.session_factory
@@ -336,6 +343,101 @@ class AgentRunService:
             raise
         self._session.refresh(run)
         return run
+
+    def _select_for_run(self, run: AgentRun) -> bool:
+        """Resolve the Campaign_Platform and the Technique_Set and store them on the run.
+
+        The platform is the fixed ``SUPPORTED_EMULATION_PLATFORM``; the platform counts
+        are informational. The Technique_Set is the campaign techniques in natural order
+        with the optional ``TECHNIQUE_SET_MAX`` limit. Atomic is only a reference and the
+        agent creates the commands, so no technique is dropped for lacking a command.
+        Returns ``False`` after failing the run with ``empty_technique_set`` (a campaign
+        with zero techniques); no phase runs in that case. The result is kept in
+        ``agent_runs.manifest`` (``campaign_platform``, ``platform_counts``,
+        ``technique_set``, ``exclusions``) and seeded into the graph state by
+        :meth:`_initial_state`.
+        """
+        from app.services.ai.campaign_platform import (
+            SUPPORTED_EMULATION_PLATFORM,
+            _campaign_technique_ids,
+            resolve_platform_counts,
+        )
+        from app.services.ai.technique_selection import (
+            SELECTION_POLICY_VERSION,
+            select_techniques,
+        )
+        from app.services.ai.termination import TerminationCode
+        from app.services.ingestion.workdir import read_env_int
+
+        store = self._state_store
+        # The platform is fixed (Docker-only lab); the counts are kept for information.
+        platform = SUPPORTED_EMULATION_PLATFORM
+        platform_counts = resolve_platform_counts(self._session, run.campaign_id)
+
+        technique_ids, package = _campaign_technique_ids(self._session, run.campaign_id)
+        max_size = read_env_int("TECHNIQUE_SET_MAX", 0) or None
+        selection = select_techniques(
+            technique_ids,
+            # Every technique counts as eligible: the pool is not a filter (Atomic is a reference).
+            lambda _tid: [{"platform": platform}],
+            platform,
+            max_size,
+        )
+        data = {
+            "campaign_platform": platform,
+            "platform_counts": platform_counts,
+            "technique_set": list(selection.technique_set),
+            "exclusions": [e.model_dump(mode="json") for e in selection.exclusions],
+            "selection_policy_version": SELECTION_POLICY_VERSION,
+        }
+        if not selection.technique_set:
+            store.fail_before_start(
+                run.id,
+                TerminationCode.EMPTY_TECHNIQUE_SET,
+                f"campaign {run.campaign_id!r} has no techniques",
+                data,
+            )
+            return False
+        store.save_selection(run.id, data)
+        self._store_run_manifest(run, data, package)
+        return True
+
+    def _store_run_manifest(self, run: AgentRun, selection: dict[str, Any], package: Any) -> None:
+        """Write the full Run_Manifest at Run start (Req. 11.1, 11.2).
+
+        It is merged over the partial manifest the selection step stored. After this
+        write the store only accepts appended exclusions.
+        """
+        from app.services.ai.llm_profiles import find_profile
+        from app.services.ai.run_manifest import build_run_manifest
+
+        profile = find_profile(run.llm_profile_id)
+        if profile is None:
+            logger.warning(
+                "Run %s: unknown LLM profile %r; no manifest.", run.id, run.llm_profile_id
+            )
+            return
+        provenance: dict[str, Any] = {}
+        if package is not None:
+            downloaded_at = getattr(package, "downloaded_at", None)
+            provenance = {
+                "version": getattr(package, "version", None),
+                "source_url": getattr(package, "source_url", None),
+                "downloaded_at": downloaded_at.isoformat() if downloaded_at else None,
+                "sha256": getattr(package, "sha256", None),
+            }
+        manifest = build_run_manifest(
+            profile=profile,
+            # The pipeline builds its chat models with the factory default temperature.
+            sampling={"temperature": 0.0},
+            stix_provenance=provenance,
+            campaign_platform=selection["campaign_platform"],
+            platform_counts=selection["platform_counts"],
+            technique_set=selection["technique_set"],
+            exclusions=selection["exclusions"],
+            selection_policy_version=selection["selection_policy_version"],
+        )
+        self._state_store.save_manifest(run.id, manifest.to_dict())
 
     def active_run(self, campaign_id: str) -> AgentRun | None:
         """Return the newest non-terminal run of the campaign, or ``None``.
@@ -741,7 +843,7 @@ class AgentRunService:
         """Mark ``run`` ``FAILED``, record the cause + partial trace, and raise (2.6/4.4/14.x).
 
         Invoked when the graph invocation in :meth:`start` / :meth:`resume` raises
-        — SEPINF unreachable or no response within the configured read timeout, a model
+        — LLM server unreachable or no response within the configured read timeout, a model
         error response, an LLM output that could not be parsed into a valid
         Attack flow/command set after the single permitted repair
         (:class:`~app.services.ai.agents.flow_agent.FlowGenerationError` and
@@ -765,7 +867,7 @@ class AgentRunService:
           payload sentinel — the phase produced no valid artifact) and its 1:1
           ``agent_phase_traces`` row, written inside a SAVEPOINT so the whole
           partial-trace write lands atomically or not at all (design §B /
-          §Error Handling). When no partial trace was captured (a SEPINF transport
+          §Error Handling). When no partial trace was captured (a LLM server transport
           error / bare timeout that reached no LLM call), no bookkeeping row is
           written at all — only ``agent_runs.error`` records the cause;
         * does NOT fall back to human curation for the Run — the AI path is the
@@ -813,7 +915,7 @@ class AgentRunService:
         # the failing agent's identity, when the failing node carried one on the
         # exception (design §A / §B). No FULL AI artifact is persisted — only a
         # minimal anchor phase-output row + its 1:1 trace row — and the write stays
-        # inside its own SAVEPOINT (Req. 2.6). A SEPINF transport error / bare
+        # inside its own SAVEPOINT (Req. 2.6). A LLM server transport error / bare
         # timeout carries no partial trace, so nothing is written here.
         self._persist_partial_trace(run, node, exc)
         self._session.commit()
@@ -828,7 +930,7 @@ class AgentRunService:
         the exception, so the read endpoint can surface a failure that identifies
         both the phase that failed and why. A node error that carries an explicit
         ``cause`` (``FlowGenerationError`` and analogous) contributes it verbatim;
-        otherwise the exception's own text (a SEPINF transport/timeout/model
+        otherwise the exception's own text (a LLM server transport/timeout/model
         error) is used.
         """
         cause = getattr(exc, "cause", None)
@@ -856,7 +958,7 @@ class AgentRunService:
 
         No FULL AI artifact is persisted for the failing phase — only this
         audit anchor (Req. 14.1, 14.2). When the exception carries no partial
-        trace (a SEPINF transport error / bare timeout that never reached an LLM
+        trace (a LLM server transport error / bare timeout that never reached an LLM
         call) this is a no-op: no bookkeeping row is written, only
         ``agent_runs.error`` records the cause.
         """
@@ -950,7 +1052,7 @@ class AgentRunService:
         ``exc.partial_traces``), from which the LAST captured entry is used (the
         most recent pass of the failing phase). The returned trace is stamped with
         the failing ``phase`` when it carries none, so the anchor row and trace
-        agree. When no partial trace is present (a SEPINF transport error / bare
+        agree. When no partial trace is present (a LLM server transport error / bare
         timeout) ``None`` is returned and no trace is persisted.
         """
         candidate: Any = None
@@ -991,6 +1093,7 @@ class AgentRunService:
         from app.models.enums import AgentPhase
 
         mapping = {
+            "intel": AgentPhase.INTEL,
             "flow": AgentPhase.FLOW,
             AgentPhase.FLOW.value: AgentPhase.FLOW,
             "operationalize": AgentPhase.OPERATIONALIZATION,
@@ -1014,10 +1117,12 @@ class AgentRunService:
     def _failing_node(exc: BaseException) -> str:
         """Identify the failing node from a graph-invocation exception (14.1/14.2).
 
-        Prefers an explicit ``node`` attribute carried by the raising exception —
+        Prefers an explicit `
+ode`` attribute carried by the raising exception —
         :class:`~app.services.ai.agents.flow_agent.FlowGenerationError` sets
-        ``node="flow"`` (Req. 14.4), and any analogous node error that follows the
-        same convention is honoured. When no such attribute is present (a SEPINF
+        `
+ode="flow"`` (Req. 14.4), and any analogous node error that follows the
+        same convention is honoured. When no such attribute is present (a LLM server
         transport error — unreachable / timeout — or a bare model error surfaced
         by the client carries no node), the node cannot be read off the exception
         and is reported as ``"unknown"`` so the recorded cause still names a node
@@ -1035,11 +1140,16 @@ class AgentRunService:
         ``iteration`` starts at 0 (the orchestrator re-seeds it) and ``history``
         starts empty (the append-only reducer accumulates the per-node trace).
         """
+        manifest = run.manifest or {}
         return {
             "campaign_id": run.campaign_id,
+            "run_id": run.id,
             "iteration": 0,
             "max_iterations": run.max_iterations,
             "history": [],
+            "campaign_platform": manifest.get("campaign_platform"),
+            "technique_set": list(manifest.get("technique_set") or []),
+            "technique_exclusions": list(manifest.get("exclusions") or []),
         }
 
     # -- outcome reading ------------------------------------------------------
@@ -1084,7 +1194,7 @@ class AgentRunService:
 
         An explicit ``max_iterations`` is clamped to the inclusive range
         ``1..100`` (Req. 3.5). When ``None`` the configured default is read from
-        ``SepinfSettings.max_iterations`` (default 3 per Req. 3.6); if that value
+        ``LlmServerSettings.max_iterations`` (default 3 per Req. 3.6); if that value
         is absent, non-integer, out of range, or the settings cannot be read, the
         default of 3 is used. A ``bool`` is rejected (it is an ``int`` subclass)
         and treated as absent.
@@ -1097,9 +1207,9 @@ class AgentRunService:
             return self._clamp(max_iterations)
 
         try:
-            from app.services.ai.config import get_sepinf_settings
+            from app.services.ai.config import get_llm_server_settings
 
-            configured: Any = get_sepinf_settings().max_iterations
+            configured: Any = get_llm_server_settings().max_iterations
         except Exception as exc:  # noqa: BLE001 -- unreadable config -> default
             logger.warning(
                 "max_iterations configuration could not be read (%s); applying "
@@ -1326,7 +1436,8 @@ class AgentRunService:
         ``index`` of the pass; ``refined_phase`` carries the phase the evaluator
         routed back into for this iteration (``None`` on the first pass), mapped
         from the final state's ``refine_phase`` onto an :class:`AgentPhase` member
-        when it names one, and ``notes`` records the per-iteration "why" — the
+        when it names one, and `
+otes`` records the per-iteration "why" — the
         evaluator's Refinement_Route / finish rationale (Req. 15.6). The row is
         flushed so its ``id`` is available for the phase-output / evaluation FKs
         written within the same transaction.
@@ -1367,6 +1478,7 @@ class AgentRunService:
         except ValueError:
             pass
         short_keys = {
+            "intel": AgentPhase.INTEL,
             "flow": AgentPhase.FLOW,
             "operationalize": AgentPhase.OPERATIONALIZATION,
             "operationalization": AgentPhase.OPERATIONALIZATION,
@@ -1383,7 +1495,8 @@ class AgentRunService:
         chose to re-enter and why) on a refining pass, or the finish reasoning on
         a passing verdict. That "why" is carried on
         ``final_state["evaluation"]["rationale"]``; this records it on the
-        iteration's ``notes`` column so the reason each iteration was refined (or
+        iteration's `
+otes`` column so the reason each iteration was refined (or
         finished) is auditable on the iteration row itself, not only on the
         evaluation row (Req. 15.6). An explicit ``final_state["notes"]`` takes
         precedence when a node set one; absent any rationale the notes stay null.
@@ -1443,6 +1556,17 @@ class AgentRunService:
         traces = final_state.get("traces")
 
         # ``only`` restricts the write to one phase (per-phase persistence).
+        intel_payload = artifacts.get("intel")
+        if intel_payload and only in (None, AgentPhase.INTEL):
+            from app.services.ai.agents import intel_agent
+
+            intel_agent.persist_phase_output(
+                self._session,
+                iteration_id,
+                intel_agent.IntelFinding.model_validate(intel_payload),
+                trace=self._trace_for(traces, AgentPhase.INTEL.value, iteration_index),
+            )
+
         flow_payload = artifacts.get("flow")
         if flow_payload and only in (None, AgentPhase.FLOW):
             from app.services.flow.generator import ProducedFlow

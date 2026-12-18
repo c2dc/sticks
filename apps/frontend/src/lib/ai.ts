@@ -87,7 +87,7 @@ export type AiRunPhase =
   | (string & {})
 
 /** Phases the researcher can approve (`{phase}` of the approve route). */
-export type ApprovableAiPhase = "operationalization" | "flow" | "environment"
+export type ApprovableAiPhase = "intel" | "operationalization" | "flow" | "environment"
 
 /** Non-fatal notice codes of a run. */
 export type AiNoticeCode = "no_distinct_flow" | "regeneration_failed" | (string & {})

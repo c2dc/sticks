@@ -39,7 +39,7 @@ Resolution order (Req. 5.4, 14.4, 14.5):
    ``source="image_catalog_semantic"``.
 2. **Docker_Image_Catalog — relational next.** Otherwise read the relational
    :class:`~app.models.domain.ImageCatalog` filtered by ``target_os``, preferring
-   a row whose ``services`` cover the need, and resolve with
+   a row whose ``port_services`` cover the need, and resolve with
    ``source="image_catalog"``.
 3. **Docker Hub online — fallback last.** Only when the catalog yields no
    adequate candidate, and a Docker Hub lookup is injected, call it through the
@@ -62,12 +62,17 @@ _Requirements: 5.4, 14.1, 14.2, 14.4, 14.5_
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Iterable
+import re
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
-from typing import Any, Protocol, runtime_checkable
+from enum import StrEnum
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
+
+if TYPE_CHECKING:
+    from app.models.domain import ImageCatalog as CatalogRow
 
 logger = logging.getLogger(__name__)
 
@@ -102,10 +107,25 @@ class ImageNeed:
     Attributes:
         target_os: Target OS the image must run on: ``linux`` | ``windows``.
         services: Services/ports the image must provide; empty when unspecified.
+        ports: Ports the target must expose; empty when unspecified.
+        packages: Packages the image should contain; empty when unspecified.
+        kind_hint: ``TargetKind`` value describing the target role, if known.
+        role_key: Stable role key of the target spec, used for the audit trail.
+        software_identity: Real product names the target must run (from the intel
+            finding); empty when unknown. When set, candidates rank by identity
+            first, version second and port coverage last (reference only).
+        software_version: Version (or version-range text) the software must match;
+            ``None`` when there is no version requirement.
     """
 
     target_os: str
     services: tuple[str, ...] = ()
+    ports: tuple[int, ...] = ()
+    packages: tuple[str, ...] = ()
+    kind_hint: str | None = None
+    role_key: str | None = None
+    software_identity: tuple[str, ...] = ()
+    software_version: str | None = None
 
 
 @dataclass(frozen=True)
@@ -123,6 +143,183 @@ class ImageResolution:
     image: str
     source: str  # "image_catalog_semantic" | "image_catalog" | "docker_hub"
     target_os: str  # "linux" | "windows"
+    digest: str | None = None  # sha256 of the pulled image, filled after the pull
+    rank: int = 0  # position among the candidates (0 = best)
+    port_coverage: str | None = None  # PortCoverage value of the catalog row, if any
+    ports_source: str | None = None  # provenance of the row ports, if known
+
+
+class PortCoverage(StrEnum):
+    """How a catalog row's known ports relate to the ports a target needs."""
+
+    COVERS = "covers"
+    UNKNOWN = "unknown"
+    MISSES = "misses"
+
+
+# ``image_catalog.enrichment_state`` value for an image the registry confirmed absent or
+# unpullable. Such rows are never port candidates; without a port need they stay usable.
+ENRICHMENT_UNAVAILABLE = "unavailable"
+
+_COVERAGE_RANK = {PortCoverage.COVERS: 0, PortCoverage.UNKNOWN: 1, PortCoverage.MISSES: 2}
+
+
+def classify_port_coverage(
+    row_ports: Sequence[int] | None, need_ports: Sequence[int]
+) -> PortCoverage:
+    """Classify a row's ports against the needed ports.
+
+    ``None`` row ports are ``UNKNOWN``. Known ports ``COVERS`` the need when they
+    are a superset of it (an empty need is covered by any known row), else
+    ``MISSES``.
+    """
+    if row_ports is None:
+        return PortCoverage.UNKNOWN
+    if set(need_ports) <= set(row_ports):
+        return PortCoverage.COVERS
+    return PortCoverage.MISSES
+
+
+def _name_tokens(text: str) -> set[str]:
+    return {token for token in re.split(r"[^a-z0-9]+", text.lower()) if token}
+
+
+def name_affinity(image: str, need: ImageNeed) -> bool:
+    """True when a token of the image name equals a token of a needed service or the role key."""
+    name = image.rsplit(":", 1)[0] if ":" in image.rsplit("/", 1)[-1] else image
+    image_tokens = _name_tokens(name)
+    need_tokens: set[str] = set()
+    for service in need.services:
+        if isinstance(service, str):
+            need_tokens |= _name_tokens(service)
+    if need.role_key:
+        need_tokens |= _name_tokens(need.role_key)
+    return bool(image_tokens & need_tokens)
+
+
+def _row_ports(row: CatalogRow) -> list[int] | None:
+    """Normalize a row's ``ports`` JSON to a list of ints; anything malformed is unknown."""
+    raw = row.ports
+    if not isinstance(raw, list):
+        return None
+    return [p for p in raw if isinstance(p, int) and not isinstance(p, bool)]
+
+
+def _coverage_of(row: CatalogRow, need: ImageNeed) -> PortCoverage:
+    return classify_port_coverage(_row_ports(row), need.ports)
+
+
+# Identity match ranks: the catalog column names the software, the image name hints at
+# it, or nothing links the row to the needed software.
+_IDENTITY_COLUMN = 0
+_IDENTITY_NAME = 1
+_IDENTITY_NONE = 2
+
+# Version compatibility ranks.
+_VERSION_COMPATIBLE = 0
+_VERSION_UNKNOWN = 1
+_VERSION_INCOMPATIBLE = 2
+
+_VERSION_TOKEN_RE = re.compile(r"[0-9a-z][0-9a-z.\-_+]*")
+
+
+def _need_identities(need: ImageNeed) -> list[str]:
+    return [i.strip().lower() for i in need.software_identity if isinstance(i, str) and i.strip()]
+
+
+def _row_identity_entries(row: CatalogRow) -> list[tuple[str, str | None]]:
+    """Normalize the row's ``software_identity`` JSON to ``(name, version|None)`` pairs."""
+    raw = getattr(row, "software_identity", None)
+    if not isinstance(raw, list):
+        return []
+    entries: list[tuple[str, str | None]] = []
+    for item in raw:
+        if isinstance(item, str) and item.strip():
+            entries.append((item.strip().lower(), None))
+        elif isinstance(item, dict):
+            name = item.get("name")
+            if not isinstance(name, str) or not name.strip():
+                continue
+            version = item.get("version")
+            clean = version.strip() if isinstance(version, str) and version.strip() else None
+            entries.append((name.strip().lower(), clean))
+    return entries
+
+
+def _names_match(left: str, right: str) -> bool:
+    """True when two product names are equal or one's tokens are a subset of the other's."""
+    a, b = _name_tokens(left), _name_tokens(right)
+    return bool(a and b) and (a <= b or b <= a)
+
+
+def _matching_entries(row: CatalogRow, need: ImageNeed) -> list[tuple[str, str | None]]:
+    wanted = _need_identities(need)
+    return [e for e in _row_identity_entries(row) if any(_names_match(e[0], w) for w in wanted)]
+
+
+def _identity_rank(row: CatalogRow, need: ImageNeed) -> int:
+    """Rank how well ``row`` matches the needed software identity (lower is better)."""
+    if _matching_entries(row, need):
+        return _IDENTITY_COLUMN
+    image = row.image
+    name = image.rsplit(":", 1)[0] if ":" in image.rsplit("/", 1)[-1] else image
+    image_tokens = _name_tokens(name)
+    for identity in _need_identities(need):
+        tokens = _name_tokens(identity)
+        if tokens and tokens <= image_tokens:
+            return _IDENTITY_NAME
+    return _IDENTITY_NONE
+
+
+def _version_fits(row_version: str, wanted: str) -> bool:
+    row_v = row_version.strip().lower()
+    tokens = _VERSION_TOKEN_RE.findall(wanted.lower())
+    for token in tokens:
+        token = token.rstrip(".-_+")
+        if token == row_v or token.startswith(row_v + ".") or row_v.startswith(token + "."):
+            return True
+    return False
+
+
+def _version_rank(row: CatalogRow, need: ImageNeed) -> int:
+    """Rank the row's version against the needed one (lower is better)."""
+    if not need.software_version or not need.software_version.strip():
+        return _VERSION_COMPATIBLE
+    versions = [v for _, v in _matching_entries(row, need) if v]
+    if not versions:
+        return _VERSION_UNKNOWN
+    if any(_version_fits(v, need.software_version) for v in versions):
+        return _VERSION_COMPATIBLE
+    return _VERSION_INCOMPATIBLE
+
+
+def _has_version_requirement(need: ImageNeed) -> bool:
+    return bool(need.software_version and need.software_version.strip())
+
+
+def _identity_admits(row: CatalogRow, need: ImageNeed) -> bool:
+    """Admission under a software identity: identity must match; port never rejects alone.
+
+    With a version requirement, a known incompatible version rejects the row and a port
+    ``misses`` still rejects it; without one, ports are reference only.
+    """
+    if _identity_rank(row, need) == _IDENTITY_NONE:
+        return False
+    if _has_version_requirement(need):
+        if _version_rank(row, need) == _VERSION_INCOMPATIBLE:
+            return False
+        if need.ports and _coverage_of(row, need) == PortCoverage.MISSES:
+            return False
+    return True
+
+
+def _identity_sort_key(row: CatalogRow, need: ImageNeed) -> tuple[int, int, int, str]:
+    return (
+        _identity_rank(row, need),
+        _version_rank(row, need),
+        _COVERAGE_RANK[_coverage_of(row, need)] if need.ports else 0,
+        row.image,
+    )
 
 
 # Source tokens for :attr:`ImageResolution.source`.
@@ -305,31 +502,163 @@ class ImageResolver:
             ImageUnavailableError: when neither the catalog nor Docker Hub
                 resolves an image for ``need``.
         """
+        if need.ports or _need_identities(need):
+            ranked = self.resolve_candidates(need, limit=1)
+            if ranked:
+                return ranked[0]
+            raise ImageUnavailableError(need)
+
         semantic = self._resolve_from_catalog_semantic(need)
         if semantic is not None:
-            return ImageResolution(
-                image=semantic,
-                source=SOURCE_IMAGE_CATALOG_SEMANTIC,
-                target_os=need.target_os,
-            )
+            return self._build(semantic, SOURCE_IMAGE_CATALOG_SEMANTIC, need)
 
         catalog = self._resolve_from_catalog(need)
         if catalog is not None:
-            return ImageResolution(
-                image=catalog,
-                source=SOURCE_IMAGE_CATALOG,
-                target_os=need.target_os,
-            )
+            return self._build(catalog, SOURCE_IMAGE_CATALOG, need)
 
         online = self._resolve_online(need)
         if online is not None:
-            return ImageResolution(
-                image=online,
-                source=SOURCE_DOCKER_HUB,
-                target_os=need.target_os,
-            )
+            return self._build(online, SOURCE_DOCKER_HUB, need)
 
         raise ImageUnavailableError(need)
+
+    def resolve_candidates(self, need: ImageNeed, limit: int = 3) -> list[ImageResolution]:
+        """Return up to ``limit`` ranked, distinct image candidates for ``need``.
+
+        Follows the same order as :meth:`resolve`: catalog semantic, catalog
+        relational, Docker Hub online. Candidates from earlier sources rank
+        first; an image already listed is skipped, so each image appears once
+        (with the source that found it first). The online lookup is only
+        consulted while fewer than ``limit`` candidates were found. Returns an
+        empty list when nothing covers the need or ``limit`` is below 1.
+        """
+        if limit < 1:
+            return []
+        entries: list[tuple[str, str, CatalogRow | None]] = []
+        seen: set[str] = set()
+
+        def add(image: str, source: str, row: CatalogRow | None) -> None:
+            if image not in seen:
+                seen.add(image)
+                entries.append((image, source, row))
+
+        for row in self._semantic_candidates(need):
+            add(row.image, SOURCE_IMAGE_CATALOG_SEMANTIC, row)
+        # Without ports the limit cuts early, as before this change.
+        identity = bool(_need_identities(need))
+        if need.ports or identity or len(entries) < limit:
+            for row in self._catalog_candidates(need):
+                add(row.image, SOURCE_IMAGE_CATALOG, row)
+        if identity:
+            # Identity, then version, then port coverage as a tie-break; stable otherwise.
+            entries.sort(key=lambda e: _identity_sort_key(e[2], need)[:3])  # type: ignore[arg-type]
+        elif need.ports:
+            # Stable: ``covers`` before ``unknown``; semantic order kept inside a group.
+            entries.sort(key=lambda e: _COVERAGE_RANK[_coverage_of(e[2], need)])  # type: ignore[arg-type]
+        entries = entries[:limit]
+        if len(entries) < limit:
+            online = self._resolve_online(need)
+            if online is not None and online not in seen:
+                entries.append((online, SOURCE_DOCKER_HUB, None))
+
+        return [
+            self._build(image, source, need, row=row, rank=rank)
+            for rank, (image, source, row) in enumerate(entries)
+        ]
+
+    def _build(
+        self,
+        image: str,
+        source: str,
+        need: ImageNeed,
+        *,
+        row: CatalogRow | None = None,
+        rank: int = 0,
+    ) -> ImageResolution:
+        """Build an :class:`ImageResolution`, filling the port coverage of its catalog row."""
+        if row is None and source != SOURCE_DOCKER_HUB:
+            row = self._find_row(image, need)
+        if row is None:
+            coverage = PortCoverage.UNKNOWN.value
+            ports_source = None
+        else:
+            coverage = _coverage_of(row, need).value
+            ports_source = row.ports_source
+        return ImageResolution(
+            image=image,
+            source=source,
+            target_os=need.target_os,
+            rank=rank,
+            port_coverage=coverage,
+            ports_source=ports_source,
+        )
+
+    def _semantic_candidates(self, need: ImageNeed) -> list[CatalogRow]:
+        """Semantic matches admitted against the relational catalog, in similarity order."""
+        if self._catalog_matcher is None:
+            return []
+        try:
+            candidates = self._catalog_matcher(need)
+        except Exception as exc:  # noqa: BLE001 -- semantic match is best-effort
+            logger.info(
+                "Catalog semantic match unavailable for target_os %s (%s: %s); "
+                "falling back to the relational image_catalog.",
+                need.target_os,
+                type(exc).__name__,
+                exc,
+            )
+            return []
+        admitted = (self._admit(c, need) for c in _clean_tokens(candidates))
+        return [row for row in admitted if row is not None]
+
+    def _catalog_candidates(self, need: ImageNeed) -> list[CatalogRow]:
+        """Relational catalog rows for the need.
+
+        Without ports this mirrors :meth:`_resolve_from_catalog`: with services,
+        covering rows come first (ordered by image name); when none cover, the
+        first row is the fallback; without services every row qualifies. With
+        ports, every non-``misses`` and non-``unavailable`` row is returned, sorted by port coverage,
+        service coverage, image-name affinity and image name.
+        """
+        from app.models.domain import ImageCatalog
+
+        rows = (
+            self._session.execute(
+                select(ImageCatalog)
+                .where(ImageCatalog.target_os == need.target_os)
+                .order_by(ImageCatalog.image.asc())
+            )
+            .scalars()
+            .all()
+        )
+        if not rows:
+            return []
+        if _need_identities(need):
+            return sorted(
+                (r for r in rows if _identity_admits(r, need)),
+                key=lambda r: _identity_sort_key(r, need),
+            )
+        if need.ports:
+            admitted = [
+                r
+                for r in rows
+                if r.enrichment_state != ENRICHMENT_UNAVAILABLE
+                and _coverage_of(r, need) != PortCoverage.MISSES
+            ]
+            return sorted(
+                admitted,
+                key=lambda r: (
+                    _COVERAGE_RANK[_coverage_of(r, need)],
+                    not self._services_cover(r.port_services, need),
+                    not name_affinity(r.image, need),
+                    r.image,
+                ),
+            )
+        if need.services:
+            covering = [r for r in rows if self._services_cover(r.port_services, need)]
+            if covering:
+                return covering
+        return list(rows) if not need.services else [rows[0]]
 
     # ---- catalog semantic match (Req. 5.4) ---------------------------------
 
@@ -364,21 +693,15 @@ class ImageResolver:
             return None
 
         for candidate in _clean_tokens(candidates):
-            if self._catalog_row_covers(candidate, need):
+            if self._admit(candidate, need) is not None:
                 return candidate
         return None
 
-    def _catalog_row_covers(self, image: str, need: ImageNeed) -> bool:
-        """True if an ``image_catalog`` row for ``image`` covers ``need``.
-
-        Confirms a semantic candidate against the Relational_Store: the row must
-        exist for ``image`` and ``need.target_os`` and, when the need names
-        services, its ``services`` must cover them. This is the relational
-        confirmation of the semantic match (Req. 5.4).
-        """
+    def _find_row(self, image: str, need: ImageNeed) -> CatalogRow | None:
+        """The ``image_catalog`` row for ``image`` and ``need.target_os``, or ``None``."""
         from app.models.domain import ImageCatalog
 
-        row = (
+        return (
             self._session.execute(
                 select(ImageCatalog)
                 .where(
@@ -390,9 +713,25 @@ class ImageResolver:
             .scalars()
             .first()
         )
+
+    def _admit(self, image: str, need: ImageNeed) -> CatalogRow | None:
+        """Return the ``image_catalog`` row for ``image`` when it is admitted for ``need``.
+
+        Relational confirmation of a semantic match (Req. 5.4). Without needed
+        ports the row must cover the need's services. With needed ports the row
+        is admitted by port coverage only (any row not classified ``misses``);
+        services only order rows afterwards.
+        """
+        row = self._find_row(image, need)
         if row is None:
-            return False
-        return self._services_cover(row.services, need)
+            return None
+        if _need_identities(need):
+            return row if _identity_admits(row, need) else None
+        if need.ports:
+            if row.enrichment_state == ENRICHMENT_UNAVAILABLE:
+                return None
+            return None if _coverage_of(row, need) == PortCoverage.MISSES else row
+        return row if self._services_cover(row.port_services, need) else None
 
     # ---- Docker Hub online fallback (Req. 5.4, 14.5) -----------------------
 
@@ -431,7 +770,7 @@ class ImageResolver:
 
         Reads the :class:`~app.models.domain.ImageCatalog` rows for
         ``need.target_os`` (ordered deterministically) and, when the need names
-        services, prefers a row whose ``services`` cover them; otherwise returns
+        services, prefers a row whose ``port_services`` cover them; otherwise returns
         the first cataloged image. Returns ``None`` when the catalog has no row
         for the target OS, so :meth:`resolve` falls through to the Docker Hub
         online fallback (Req. 5.4).
@@ -452,7 +791,7 @@ class ImageResolver:
 
         if need.services:
             for row in rows:
-                if self._services_cover(row.services, need):
+                if self._services_cover(row.port_services, need):
                     return row.image
 
         return rows[0].image
@@ -545,7 +884,19 @@ def _semantic_query(need: ImageNeed) -> str:
     descriptions in the embedding space (Req. 5.4).
     """
     services = ", ".join(need.services) if need.services else ""
-    return f"docker image for {need.target_os} services: {services}".strip()
+    query = f"docker image for {need.target_os} services: {services}".strip()
+    identities = _need_identities(need)
+    if identities:
+        query += " software: " + ", ".join(identities)
+        if _has_version_requirement(need):
+            query += f" version: {need.software_version}"
+    if need.kind_hint:
+        query += f" kind: {need.kind_hint}"
+    if need.ports:
+        query += " ports: " + ", ".join(str(p) for p in need.ports)
+    if need.packages:
+        query += " packages: " + ", ".join(need.packages)
+    return query
 
 
 def _catalog_hit_image(hit: Any, target_os: str) -> str | None:
@@ -612,6 +963,9 @@ __all__ = [
     "ImageResolution",
     "ImageResolver",
     "ImageUnavailableError",
+    "PortCoverage",
     "build_catalog_semantic_matcher",
+    "classify_port_coverage",
     "detect_target_os",
+    "name_affinity",
 ]

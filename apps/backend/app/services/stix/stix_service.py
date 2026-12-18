@@ -1,9 +1,11 @@
 """StixService — fetch (in memory) and analyse STIX 2.x bundles.
 
 The service powers the flow *Landing → STIX base listing → Intelligence
-dashboard → Campaign/Adversary selection*. It holds **no state on disk**: the
-bundle is downloaded from the MITRE ``attack-stix-data`` repository straight
-into memory (:meth:`StixService.fetch_bundle`), the derivations
+dashboard → Campaign/Adversary selection*. It holds **no state on disk** and
+never writes a file itself: the bundle is downloaded from the MITRE
+``attack-stix-data`` repository into memory (:meth:`StixService.fetch_bundle`,
+or :meth:`StixService.fetch_bundle_raw`, which also returns the original bytes
+so the persistence service can store them in the bundle store), the derivations
 (:meth:`dashboard`, :meth:`list_campaigns`, :meth:`list_adversaries`) are pure
 functions over the in-memory bundle, and the result is persisted in the database
 by :class:`~app.services.stix.stix_persistence_service.StixPersistenceService`
@@ -28,6 +30,7 @@ import re
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -161,6 +164,15 @@ SLUG_TO_STIX: dict[str, dict[str, Any]] = {
 # ---------------------------------------------------------------------------
 # Typed download error (Req. 2.5, 2.7)
 # ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class RawBundle:
+    """A downloaded bundle with its original bytes and source URL."""
+
+    bundle: dict
+    raw: bytes
+    source_url: str
 
 
 class StixDownloadError(Exception):
@@ -455,8 +467,9 @@ class StixService:
     """Fetches (in memory) and analyses STIX 2.x enterprise-attack bundles.
 
     An injectable ``http_client`` (an object with ``get(url, timeout=...)``)
-    keeps the single network egress (:meth:`fetch_bundle`) mockable. Nothing is
-    ever written to disk.
+    keeps the single network egress (:meth:`fetch_bundle`) mockable. This class
+    never writes to disk; storing the original bytes is done by the persistence
+    service through the bundle store.
     """
 
     def __init__(self, http_client: Any = None) -> None:
@@ -507,6 +520,74 @@ class StixService:
                 version=version,
             )
         return bundle
+
+    def fetch_bundle_raw(self, version: str) -> RawBundle:
+        """Download the bundle and also return the exact response bytes and the URL.
+
+        Same validation and failure modes as :meth:`fetch_bundle`, but the caller
+        gets the original bytes (to store and hash them) and the source URL
+        (provenance, Req. 3.1, 3.2). This method does not write to disk itself.
+
+        Raises:
+            StixDownloadError: same cases as :meth:`fetch_bundle`.
+        """
+        if not isinstance(version, str) or not _VERSION_RE.fullmatch(version):
+            raise StixDownloadError(
+                f"Invalid version '{version}': download refused without accessing the network.",
+                version=version if isinstance(version, str) else None,
+            )
+
+        url = self._versioned_url(version)
+        try:
+            raw = self._download_raw_bytes(url)
+        except StixDownloadError:
+            raise
+        except Exception as exc:
+            raise StixDownloadError(
+                f"Could not fetch base v{version} from the MITRE ATT&CK repository: {exc}.",
+                version=version,
+            ) from exc
+
+        try:
+            bundle = json.loads(raw)
+        except (json.JSONDecodeError, ValueError) as exc:
+            raise StixDownloadError(
+                f"Content downloaded for base v{version} is not valid JSON: {exc}.",
+                version=version,
+            ) from exc
+        if not isinstance(bundle, dict) or not isinstance(bundle.get("objects"), list):
+            raise StixDownloadError(
+                f"Content downloaded for base v{version} is not a valid STIX bundle "
+                '(expected a JSON object with an "objects" list).',
+                version=version,
+            )
+        return RawBundle(bundle=bundle, raw=raw, source_url=url)
+
+    def _download_raw_bytes(self, url: str) -> bytes:
+        """GET ``url`` and return the response body as the exact bytes received."""
+        client = self._http_client
+        if client is not None:
+            response = client.get(url, timeout=self._DOWNLOAD_TIMEOUT_S)
+        else:
+            import requests  # Local import: only the network path needs it.
+
+            response = requests.get(url, timeout=self._DOWNLOAD_TIMEOUT_S)
+
+        raise_for_status = getattr(response, "raise_for_status", None)
+        if callable(raise_for_status):
+            raise_for_status()
+        else:
+            status = getattr(response, "status_code", None)
+            if isinstance(status, int) and not (200 <= status < 300):
+                raise StixDownloadError(f"Unexpected HTTP response ({status}) when downloading {url}.")
+
+        body = getattr(response, "content", None)
+        if isinstance(body, (bytes, bytearray)):
+            return bytes(body)
+        text = getattr(response, "text", None)
+        if isinstance(text, str):
+            return text.encode("utf-8")
+        raise StixDownloadError(f"Response without a usable body when downloading {url}.")
 
     # Canonical raw base of the official MITRE ATT&CK STIX data.
     _URL_BASE_CANONICA = (
@@ -899,3 +980,179 @@ class StixService:
             )
 
         return adversaries
+
+    # ---- software / vulnerability derivation (campaign-intel) --------------
+
+    _SOFTWARE_TYPES = frozenset({"malware", "tool", "software"})
+    _CVE_PATTERN = re.compile(r"^CVE-\d{4}-\d{4,}$", re.IGNORECASE)
+
+    @staticmethod
+    def _objects_of(bundle: Any) -> list[dict[str, Any]]:
+        """Dict objects of ``bundle["objects"]``; anything malformed yields an empty list."""
+        objects = bundle.get("objects") if isinstance(bundle, dict) else None
+        if not isinstance(objects, list):
+            return []
+        return [obj for obj in objects if isinstance(obj, dict)]
+
+    @staticmethod
+    def _relationship_ends(obj: dict[str, Any]) -> tuple[str, str, str] | None:
+        """``(relationship_type, source_ref, target_ref)`` of a relationship, or ``None``."""
+        if obj.get("type") != "relationship":
+            return None
+        relationship_type = obj.get("relationship_type")
+        source_ref = obj.get("source_ref")
+        target_ref = obj.get("target_ref")
+        if not (
+            isinstance(relationship_type, str)
+            and isinstance(source_ref, str)
+            and isinstance(target_ref, str)
+        ):
+            return None
+        return relationship_type, source_ref, target_ref
+
+    @staticmethod
+    def _name_and_description(obj: dict[str, Any], stix_id: str) -> tuple[str, str | None]:
+        """Name (falling back to the id) and optional description of a STIX object."""
+        raw_name = obj.get("name")
+        name = raw_name if isinstance(raw_name, str) and raw_name else stix_id
+        raw_description = obj.get("description")
+        return name, raw_description if isinstance(raw_description, str) else None
+
+    @classmethod
+    def _derive_campaign_software(cls, bundle: dict) -> dict[str, list[dict[str, Any]]]:
+        """Software each campaign uses, keyed by campaign STIX id.
+
+        Follows ``uses`` relationships from a ``campaign`` (directly) and from the
+        ``intrusion-set`` it is ``attributed-to`` to ``malware``/``tool``/``software``
+        targets. Each value is a list of ``{stix_id, stix_type, name, description}``
+        in bundle order without duplicates. Campaigns without software are omitted.
+        Malformed objects and dangling references are skipped, never invented.
+        """
+        objects = cls._objects_of(bundle)
+
+        campaign_ids: list[str] = []
+        intrusion_set_ids: set[str] = set()
+        software_by_id: dict[str, dict[str, Any]] = {}
+        for obj in objects:
+            stix_id = obj.get("id")
+            object_type = obj.get("type")
+            if not isinstance(stix_id, str):
+                continue
+            if object_type == "campaign":
+                if stix_id not in campaign_ids:
+                    campaign_ids.append(stix_id)
+            elif object_type == "intrusion-set":
+                intrusion_set_ids.add(stix_id)
+            elif object_type in cls._SOFTWARE_TYPES and stix_id not in software_by_id:
+                name, description = cls._name_and_description(obj, stix_id)
+                software_by_id[stix_id] = {
+                    "stix_id": stix_id,
+                    "stix_type": object_type,
+                    "name": name,
+                    "description": description,
+                }
+
+        known_campaigns = set(campaign_ids)
+        # Software used by each source (campaign or intrusion-set), and attribution.
+        used_by_source: dict[str, list[str]] = {}
+        actors_by_campaign: dict[str, list[str]] = {}
+        for obj in objects:
+            ends = cls._relationship_ends(obj)
+            if ends is None:
+                continue
+            relationship_type, source_ref, target_ref = ends
+            if relationship_type == "uses" and target_ref in software_by_id:
+                if source_ref in known_campaigns or source_ref in intrusion_set_ids:
+                    used = used_by_source.setdefault(source_ref, [])
+                    if target_ref not in used:
+                        used.append(target_ref)
+            elif (
+                relationship_type == "attributed-to"
+                and source_ref in known_campaigns
+                and target_ref in intrusion_set_ids
+            ):
+                actors = actors_by_campaign.setdefault(source_ref, [])
+                if target_ref not in actors:
+                    actors.append(target_ref)
+
+        result: dict[str, list[dict[str, Any]]] = {}
+        for campaign_id in campaign_ids:
+            ordered: list[str] = list(used_by_source.get(campaign_id, []))
+            for actor_id in actors_by_campaign.get(campaign_id, []):
+                for software_id in used_by_source.get(actor_id, []):
+                    if software_id not in ordered:
+                        ordered.append(software_id)
+            if ordered:
+                result[campaign_id] = [dict(software_by_id[sid]) for sid in ordered]
+        return result
+
+    @classmethod
+    def _extract_cve_ids(cls, obj: dict[str, Any]) -> list[str]:
+        """CVE ids (upper-case, de-duplicated, in order) from ``external_references``."""
+        references = obj.get("external_references")
+        if not isinstance(references, list):
+            return []
+        cve_ids: list[str] = []
+        for reference in references:
+            if not isinstance(reference, dict):
+                continue
+            external_id = reference.get("external_id")
+            if not isinstance(external_id, str):
+                continue
+            candidate = external_id.strip()
+            if cls._CVE_PATTERN.match(candidate):
+                candidate = candidate.upper()
+                if candidate not in cve_ids:
+                    cve_ids.append(candidate)
+        return cve_ids
+
+    @classmethod
+    def _derive_vulnerabilities(
+        cls, bundle: dict
+    ) -> tuple[list[dict[str, Any]], dict[str, list[str]]]:
+        """Vulnerability SDOs and the campaigns that reference them.
+
+        Returns ``(vulnerabilities, links)``. ``vulnerabilities`` is a list of
+        ``{stix_id, name, description, cve_ids}`` in bundle order (first declaration
+        of an id wins). ``links`` maps a campaign STIX id to the ids of the
+        vulnerabilities related to it by any relationship, in either direction.
+        Malformed objects and relationships to unknown objects are skipped.
+        """
+        objects = cls._objects_of(bundle)
+
+        vulnerabilities: list[dict[str, Any]] = []
+        vulnerability_ids: set[str] = set()
+        campaign_ids: set[str] = set()
+        for obj in objects:
+            stix_id = obj.get("id")
+            if not isinstance(stix_id, str):
+                continue
+            if obj.get("type") == "campaign":
+                campaign_ids.add(stix_id)
+            elif obj.get("type") == "vulnerability" and stix_id not in vulnerability_ids:
+                name, description = cls._name_and_description(obj, stix_id)
+                vulnerability_ids.add(stix_id)
+                vulnerabilities.append(
+                    {
+                        "stix_id": stix_id,
+                        "name": name,
+                        "description": description,
+                        "cve_ids": cls._extract_cve_ids(obj),
+                    }
+                )
+
+        links: dict[str, list[str]] = {}
+        for obj in objects:
+            ends = cls._relationship_ends(obj)
+            if ends is None:
+                continue
+            _, source_ref, target_ref = ends
+            for campaign_id, vulnerability_id in (
+                (source_ref, target_ref),
+                (target_ref, source_ref),
+            ):
+                if campaign_id in campaign_ids and vulnerability_id in vulnerability_ids:
+                    linked = links.setdefault(campaign_id, [])
+                    if vulnerability_id not in linked:
+                        linked.append(vulnerability_id)
+        return vulnerabilities, links

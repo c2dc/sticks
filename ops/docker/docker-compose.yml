@@ -5,54 +5,73 @@
 name: sticks
 
 # ============================================================
-# STATIC NETWORK CONFIGURATION  (CONTAINED-BY-DEFAULT)
+# LAB TOPOLOGY  (CONTAINED-BY-DEFAULT)
 # ============================================================
-# The attack/target lab lives ONLY on `internal: true` networks. Those networks
-# have no gateway to the host or the internet, so the adversary emulation cannot
-# reach the host or escape to the outside world on ANY machine (including a work
-# laptop). `internal: true` affects RUNTIME only — `docker build` still uses
-# Docker's default build network, so the Dockerfiles build normally.
+# Only the ATTACKER PLANE is static. Compose declares and starts exactly two lab
+# services: caldera-attacker (C2) and kali-attacker (attack node). Everything on
+# the target side is dynamic and per Run:
+#
+#   - The backend creates one `internal: true` bridge network per Run network
+#     (named `sticks-net-r<run_id>-<network_key>`), with a `/24` subnet leased from
+#     STICKS_TARGET_NETWORK_SUBNET_POOL, and labelled `sticks.managed=true`.
+#   - The backend creates the target containers, attaches them (and Kali, when the
+#     plan makes the network attacker-reachable) to those networks, and removes
+#     every one of them at teardown. Compose never creates or removes them, so
+#     `docker compose down` does not touch them.
+#
+# `internal: true` networks have no gateway to the host or the internet, so the
+# adversary emulation cannot reach the host or escape to the outside world on ANY
+# machine (including a work laptop). `internal: true` affects RUNTIME only:
+# `docker build` still uses Docker's default build network.
 #
 # Naming convention:
 #   -attacker  -> adversary side (caldera-attacker C2, kali-attacker node)
-#   -target    -> victim side (nginx-target web, mariadb-target backend)
+#   -target    -> legacy victim services (profile `legacy-targets`, never started by a Run)
 #
 # ONLY published host port on the lab: caldera-attacker 8888 (UI + API at
-# localhost:8888). mariadb-target / nginx-target / kali-attacker publish NO host
-# ports. No external DNS on lab services.
+# localhost:8888). kali-attacker publishes NO host ports. No external DNS on lab
+# services.
 #
 # caldera-attacker ALSO joins `caldera-mgmt-network` (a bridge, NOT internal).
 # Docker only publishes host ports when a container is on at least one
 # non-internal network, so this management bridge is what actually exposes 8888
-# to the host. It carries only Caldera's control channel; the other lab services
-# remain internal-only with no host or internet access. The service keeps the
-# network alias `caldera` on the attack network so the kali agent's
+# to the host. It carries only Caldera's control channel. The service keeps the
+# network alias `caldera` on the attacker plane so the kali agent's
 # `http://caldera:8888` still works, and gets the dedicated alias `caldera-c2`
 # on the management network, which is the name the backend uses to reach it.
 #
 # The containerized sticks-backend (opt-in `containers` profile) ALSO joins
 # `caldera-mgmt-network`, next to `app-network`, to reach `http://caldera-c2:8888`
-# directly (no host.docker.internal / host-gateway hop). This does not weaken
-# containment: the mgmt bridge is the control plane, not a lab network. Neither
-# kali-attacker nor any target is on it, the backend stays OFF every
-# `internal: true` attack network, and isolation checks only inspect the lab
+# directly. This does not weaken containment: the mgmt bridge is the control
+# plane, not a lab network. Kali and the targets are not on it, the backend stays
+# OFF every `internal: true` lab network, and isolation checks only inspect the lab
 # target containers, never the backend or this bridge.
 #
-# NETWORK                SUBNET            HOST               IP           (internal)
+# NETWORK                SUBNET (default)  HOST               IP (default)    (internal)
 # ------------------------------------------------------------
-# caldera-kali-network   192.168.10.0/24   caldera-attacker   192.168.10.10   yes
-# caldera-kali-network   192.168.10.0/24   kali-attacker      192.168.10.20   yes
-# caldera-mgmt-network   192.168.40.0/24   caldera-attacker   (dynamic)       no  (alias caldera-c2)
-# caldera-mgmt-network   192.168.40.0/24   sticks-backend     (dynamic)       no  (opt-in profile)
+# caldera-kali-network   192.168.10.0/24   caldera-attacker   192.168.10.10   yes  (attacker plane)
+# caldera-kali-network   192.168.10.0/24   kali-attacker      192.168.10.20   yes  (attacker plane)
+# caldera-mgmt-network   192.168.40.0/24   caldera-attacker   (dynamic)       no   (alias caldera-c2)
+# caldera-mgmt-network   192.168.40.0/24   sticks-backend     (dynamic)       no   (opt-in profile)
+# sticks-net-r<run>-<key> /24 from pool    targets (+ Kali)   (backend-leased) yes (created by the backend per Run)
 #
-# kali-nginx-network     192.168.20.0/24   kali-attacker      192.168.20.20   yes
-# kali-nginx-network     192.168.20.0/24   nginx-target       192.168.20.30   yes
+# The four attacker-plane values above are variables of the repository-root `.env`
+# (STICKS_ATTACKER_PLANE_SUBNET, STICKS_CALDERA_ATTACKER_IP, STICKS_KALI_ATTACKER_IP,
+# STICKS_CALDERA_MGMT_SUBNET); the defaults shown apply when they are unset. A
+# subnet remap belongs in the root `.env`, which both compose (`--env-file`) and the
+# backend read. An override file that remaps these subnets leaves the backend
+# unaware (reported as `lab_config_drift`). A changed value needs `docker compose down`.
 #
-# nginx-db-network       192.168.30.0/24   nginx-target       192.168.30.30   yes
-# nginx-db-network       192.168.30.0/24   mariadb-target     192.168.30.40   yes
+# LEGACY (profile `legacy-targets`, removed by task 17.3): nginx-target and
+# mariadb-target and their two fixed networks are kept only until that task. No Run
+# starts the profile.
+#
+# kali-nginx-network     192.168.20.0/24   nginx-target       192.168.20.30   yes  (legacy)
+# nginx-db-network       192.168.30.0/24   nginx-target       192.168.30.30   yes  (legacy)
+# nginx-db-network       192.168.30.0/24   mariadb-target     192.168.30.40   yes  (legacy)
 #
 # APPLICATION LAYER (Pipeline_UI): frontend/backend/postgres on `app-network`
-# (bridge) ONLY — unchanged, separate from the attack lab.
+# (bridge) ONLY, separate from the attack lab.
 # ============================================================
 
 services:
@@ -60,6 +79,7 @@ services:
   # Lab TARGET backend (SUT-B). Despite the legacy "db" name, the engine is
   # MariaDB (not MySQL) and the container also serves web content on :80.
   mariadb-target:
+    profiles: ["legacy-targets"]  # legacy: no Run starts it; removed by task 17.3
     build: .docker/db
     image: sticks-mariadb-target:latest
     container_name: sticks-mariadb-target
@@ -85,6 +105,7 @@ services:
 
   # NGINX - Lab TARGET web server (SUT-A). The primary web attack target.
   nginx-target:
+    profiles: ["legacy-targets"]  # legacy: no Run starts it; removed by task 17.3
     build: .docker/nginx
     image: sticks-nginx-target:latest
     container_name: sticks-nginx-target
@@ -103,8 +124,14 @@ services:
 
   # CALDERA - Red Team C2 Platform (attacker-side: orchestrates the emulation).
   caldera-attacker:
-    build: .docker/caldera
+    build:
+      context: .docker/caldera
+      labels:
+        sticks.build_hash: ${STICKS_BUILD_HASH_CALDERA_ATTACKER:-}
     image: sticks-caldera-attacker:latest
+    labels:
+      sticks.managed: "true"
+      sticks.role: attacker
     container_name: sticks-caldera-attacker
     # NOTE: no --build — the magma UI is already compiled into the image (ui-build stage). Running the UI build at runtime fails (ENOTEMPTY) due to the source bind-mount.
     entrypoint:
@@ -127,7 +154,7 @@ services:
       - CALDERA_SSL=false
     networks:
       caldera-kali-network:
-        ipv4_address: 192.168.10.10  # Fixed IP inside Caldera-Kali network (attack plane)
+        ipv4_address: ${STICKS_CALDERA_ATTACKER_IP:-192.168.10.10}  # Fixed IP on the attacker plane
         # Keep the DNS name `caldera` on this network so the kali agent's
         # `http://caldera:8888` beacon keeps resolving after the service rename.
         aliases:
@@ -148,7 +175,12 @@ services:
     build:
       context: .docker/kali
       dockerfile: Dockerfile
+      labels:
+        sticks.build_hash: ${STICKS_BUILD_HASH_KALI_ATTACKER:-}
     image: sticks-kali-attacker:latest
+    labels:
+      sticks.managed: "true"
+      sticks.role: attacker
     container_name: sticks-kali-attacker
     hostname: kali-attacker
     volumes:
@@ -158,9 +190,9 @@ services:
       - ./kali-data:/root
     networks:
       caldera-kali-network:
-        ipv4_address: 192.168.10.20  # Fixed IP for communication with Caldera (internal-only)
-      kali-nginx-network:
-        ipv4_address: 192.168.20.20  # Fixed IP for communication with Nginx (internal-only)
+        ipv4_address: ${STICKS_KALI_ATTACKER_IP:-192.168.10.20}  # Fixed IP on the attacker plane (internal-only)
+    # Kali starts on the attacker plane ONLY. The backend attaches it to the
+    # attacker-reachable Target_Networks of each Run.
     # Minimal capabilities for contained emulation: NET_RAW lets nmap/ping use
     # raw sockets. NET_ADMIN/SYS_ADMIN and privileged mode removed — not needed
     # for scanning the target inside the internal networks, and dropping them
@@ -172,15 +204,21 @@ services:
     stdin_open: true
     tty: true
     restart: unless-stopped
+    # The start command downloads sandcat from Caldera. Started before Caldera answers, the
+    # download is empty, the container exits and restarts, and `up --wait` can return while
+    # Kali has no address yet (the Lab_Config_Drift check then reads it as unreadable).
+    depends_on:
+      caldera-attacker:
+        condition: service_healthy
 
   # ============================================================
   # APPLICATION LAYER (Pipeline_UI) — NOT part of the attack lab
   # ------------------------------------------------------------
   # frontend, backend and banco live on the application-layer bridge
   # network `app-network`; the backend additionally joins the control-plane
-  # bridge `caldera-mgmt-network`. They MUST NOT join the internal attack
-  # networks (caldera-kali-network / kali-nginx-network / nginx-db-network,
-  # all `internal: true`). The backend reaches Caldera over the mgmt network
+  # bridge `caldera-mgmt-network`. They MUST NOT join the internal lab
+  # networks (the attacker plane and the per-Run target networks, all
+  # `internal: true`). The backend reaches Caldera over the mgmt network
   # at http://caldera-c2:8888 and reads the Docker Engine API (socket,
   # read-only) purely to inspect container isolation.
   # ============================================================
@@ -198,9 +236,10 @@ services:
       POSTGRES_USER: pipeline_ui
       POSTGRES_PASSWORD: pipeline_ui
     ports:
-      # Bound to 127.0.0.1 so ONLY this machine can reach Postgres. This lets
-      # the native (host) backend dev server connect at localhost:9090 (see docker-compose.override.yml).
-      - "127.0.0.1:9090:5432"
+      # Bound to 127.0.0.1 so ONLY this machine can reach Postgres. The host port
+      # comes from the repository-root .env (STICKS_POSTGRES_HOST_PORT, default
+      # 6332); keep STICKS_DATABASE_URL's port in sync with it.
+      - "127.0.0.1:${STICKS_POSTGRES_HOST_PORT:-6332}:5432"
     volumes:
       - sticks-postgres-data:/var/lib/postgresql/data
     networks:
@@ -237,11 +276,11 @@ services:
       - "alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload --reload-dir /repo/apps/backend/app"
     environment:
       # Point the backend at the `postgres` PostgreSQL service when run via compose.
-      PIPELINE_UI_DATABASE_URL: postgresql+psycopg://pipeline_ui:pipeline_ui@postgres:5432/pipeline_ui
-      PIPELINE_UI_ENVIRONMENT: development
+      STICKS_DATABASE_URL: postgresql+psycopg://pipeline_ui:pipeline_ui@postgres:5432/pipeline_ui
+      STICKS_ENVIRONMENT: development
       # Caldera C2 (alias `caldera-c2` on the mgmt network) and its red API key (KEY header).
-      PIPELINE_UI_CALDERA_URL: ${PIPELINE_UI_CALDERA_URL:-http://caldera-c2:8888}
-      PIPELINE_UI_CALDERA_KEY: ${PIPELINE_UI_CALDERA_KEY:-ADMIN123}
+      STICKS_CALDERA_URL: ${STICKS_CALDERA_URL:-http://caldera-c2:8888}
+      STICKS_CALDERA_KEY: ${STICKS_CALDERA_KEY:-ADMIN123}
       # STIX versions that replace the default "newest version" item of the
       # `stix_packages` ingestion (comma separated, `latest` allowed). Empty = the
       # newest version. Versions already in the database and the one required by
@@ -280,13 +319,21 @@ services:
   #   docker compose --profile containers up -d sticks-frontend sticks-backend
   sticks-frontend:
     profiles: ["containers"]
-    image: node:20-slim
+    image: node:24-slim
     container_name: sticks-frontend
     working_dir: /app
     # Install deps on first boot (into the named node_modules volume) then start
     # the Vite dev server. --host 0.0.0.0 so the published port is reachable;
     # --port 4173 keeps the existing 8000:4173 host mapping valid.
-    command: sh -c "npm install && npm run dev -- --host 0.0.0.0 --port 4173"
+    # pnpm comes from corepack (version pinned by "packageManager" in package.json).
+    # The pnpm workspace lives at the repo root, so the root manifests are mounted
+    # read-only next to the frontend source (see volumes) and the install is filtered
+    # to the frontend package. A recent corepack is installed first: the one bundled
+    # with node:24 cannot download current pnpm releases.
+    command: >
+      sh -c "npm install -g corepack@latest && corepack enable &&
+      pnpm install --frozen-lockfile --filter ./apps/frontend... &&
+      pnpm --filter ./apps/frontend run dev --host 0.0.0.0 --port 4173"
     environment:
       VITE_API_BASE_URL: http://localhost:8010/api
       VITE_WS_BASE_URL: ws://localhost:8010
@@ -296,10 +343,17 @@ services:
       - "127.0.0.1:8000:4173"
     volumes:
       # Bind-mount the frontend source so edits hot-reload without a rebuild.
-      - ../../apps/frontend:/app
-      # Named volume for node_modules so the container's installed deps are not
-      # shadowed by the (dep-free) host source mount.
-      - sticks-frontend-node-modules:/app/node_modules
+      - ../../apps/frontend:/app/apps/frontend
+      # Root workspace manifests (read-only): pnpm needs the workspace file and the
+      # lockfile to resolve the frontend package.
+      - ../../package.json:/app/package.json:ro
+      - ../../pnpm-workspace.yaml:/app/pnpm-workspace.yaml:ro
+      - ../../pnpm-lock.yaml:/app/pnpm-lock.yaml:ro
+      # Named volumes for node_modules so the container's installed deps are not
+      # shadowed by the host source mount (pnpm links the frontend deps into the
+      # package's own node_modules and keeps the store under the root one).
+      - sticks-frontend-node-modules:/app/apps/frontend/node_modules
+      - sticks-frontend-root-node-modules:/app/node_modules
     networks:
       - app-network
     depends_on:
@@ -308,7 +362,8 @@ services:
 
 
 # NETWORK CONFIGURATION
-# hierarquical configuration: localhost -> caldera -> kali -> nginx -> db
+# Declared networks: the application layer, the C2 management plane and the
+# attacker plane. Target-side networks are created per Run by the backend.
 
 networks:
   # APPLICATION LAYER: frontend <-> backend <-> banco ONLY.
@@ -331,19 +386,17 @@ networks:
     driver: bridge
     ipam:
       config:
-        - subnet: 192.168.40.0/24
-          gateway: 192.168.40.1
+        - subnet: ${STICKS_CALDERA_MGMT_SUBNET:-192.168.40.0/24}
 
-  # 1. PRIVATE: Caldera ↔ Kali ONLY
+  # ATTACKER PLANE: Caldera ↔ Kali (the only static lab network of the Run path).
   caldera-kali-network:
     name: sticks-caldera-kali-network
     driver: bridge
     internal: true  # No external access
     ipam:
       config:
-        - subnet: 192.168.10.0/24  # Custom subnet
-          gateway: 192.168.10.1
-  # 2. PRIVATE: Kali ↔ Nginx
+        - subnet: ${STICKS_ATTACKER_PLANE_SUBNET:-192.168.10.0/24}
+  # LEGACY (used only by profile `legacy-targets`; removed by task 17.3): Kali ↔ Nginx
   kali-nginx-network:
     name: sticks-kali-nginx-network
     driver: bridge
@@ -353,7 +406,7 @@ networks:
         - subnet: 192.168.20.0/24  # Custom subnet
           gateway: 192.168.20.1    # Network gateway
 
-  # 3. PRIVATE: Nginx ↔ DB
+  # LEGACY (used only by profile `legacy-targets`; removed by task 17.3): Nginx ↔ DB
   nginx-db-network:
     name: sticks-nginx-db-network
     driver: bridge
@@ -381,3 +434,5 @@ volumes:
   # installed dependencies from being shadowed by the host source bind-mount.
   sticks-frontend-node-modules:
     name: sticks-frontend-node-modules
+  sticks-frontend-root-node-modules:
+    name: sticks-frontend-root-node-modules

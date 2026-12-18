@@ -1,16 +1,16 @@
-"""SEPINF settings and configuration access (lazy).
+"""LLM server settings and configuration access (lazy).
 
-Hosts :class:`SepinfSettings` (pydantic-settings) reading ``SEPINF_BASE_URL``,
-``SEPINF_MODEL_ID``, ``SEPINF_API_KEY``, ``AI_MAX_ITERATIONS``,
+Hosts :class:`LlmServerSettings` (pydantic-settings) reading ``LLM_SERVER_BASE_URL``,
+``LLM_SERVER_MODEL_ID``, ``LLM_SERVER_API_KEY``, ``AI_MAX_ITERATIONS``,
 ``AI_EMBEDDING_DIM`` and ``AI_RETRIEVAL_K`` from the **root** ``.env`` (the
 repository-level file, not the backend-local one), plus a cached
-:func:`get_sepinf_settings` accessor (task 1.2).
+:func:`get_llm_server_settings` accessor (task 1.2).
 
 No settings are instantiated at import time; configuration is resolved lazily on
 first access so importing this module performs no I/O and opens no network
 connection (Requirements 1.7, 7.4).
 
-Secrets note: ``SEPINF_API_KEY`` is read from the environment only and is never
+Secrets note: ``LLM_SERVER_API_KEY`` is read from the environment only and is never
 hardcoded (Requirement 7.2) and never logged or echoed (Requirement 7.3).
 """
 
@@ -32,8 +32,8 @@ DEFAULT_LLM_PREFLIGHT_RESPONSE_TIMEOUT_SECONDS = 120.0
 def _root_env_file() -> str:
     """Resolve the repository-root ``.env`` path.
 
-    The SEPINF variables live in the repository-root ``.env`` (without the
-    ``PIPELINE_UI_`` prefix the backend ``Settings`` uses). This module may be
+    The LLM server variables live in the repository-root ``.env`` (without the
+    ``STICKS_`` prefix the backend ``Settings`` uses). This module may be
     imported with any current working directory, so the path is resolved
     relative to this file rather than the CWD:
 
@@ -46,8 +46,8 @@ def _root_env_file() -> str:
     return str(Path(__file__).resolve().parents[5] / ".env")
 
 
-class SepinfSettings(BaseSettings):
-    """SEPINF LLM endpoint settings (OpenAI-compatible). Read from the root ``.env``.
+class LlmServerSettings(BaseSettings):
+    """LLM server endpoint settings (OpenAI-compatible). Read from the root ``.env``.
 
     The three endpoint values are intentionally defaulted to empty strings so
     that an absent variable is indistinguishable from an empty one; the
@@ -61,9 +61,9 @@ class SepinfSettings(BaseSettings):
         extra="ignore",
     )
 
-    base_url: str = Field(default="", alias="SEPINF_BASE_URL")
-    model_id: str = Field(default="", alias="SEPINF_MODEL_ID")
-    api_key: str = Field(default="", alias="SEPINF_API_KEY")  # never logged
+    base_url: str = Field(default="", alias="LLM_SERVER_BASE_URL")
+    model_id: str = Field(default="", alias="LLM_SERVER_MODEL_ID")
+    api_key: str = Field(default="", alias="LLM_SERVER_API_KEY")  # never logged
 
     # Loop + memory knobs (overridable via env). ``max_iterations`` defaults to 3
     # per Requirement 3.6.
@@ -109,7 +109,7 @@ class SepinfSettings(BaseSettings):
         settings object (Requirement 7.3).
         """
         return (
-            f"SepinfSettings(base_url={self.base_url!r}, model_id={self.model_id!r}, "
+            f"LlmServerSettings(base_url={self.base_url!r}, model_id={self.model_id!r}, "
             f"api_key='***', max_iterations={self.max_iterations}, "
             f"embedding_dim={self.embedding_dim}, retrieval_k={self.retrieval_k}, "
             f"llm_connect_timeout_seconds={self.llm_connect_timeout_seconds}, "
@@ -122,9 +122,9 @@ class SepinfSettings(BaseSettings):
 
 
 @lru_cache(maxsize=1)
-def get_sepinf_settings() -> SepinfSettings:
-    """Return a cached :class:`SepinfSettings` instance.
+def get_llm_server_settings() -> LlmServerSettings:
+    """Return a cached :class:`LlmServerSettings` instance.
 
     Resolved lazily on first call; importing this module instantiates nothing.
     """
-    return SepinfSettings()
+    return LlmServerSettings()

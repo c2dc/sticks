@@ -3,8 +3,10 @@ package into the database.
 
 This service is the single point in the system that writes the STIX tables. It
 receives a bundle **already in memory** (downloaded by
-:meth:`~app.services.stix.stix_service.StixService.fetch_bundle`, never written
-to disk), derives its structured content (type counts, campaigns, techniques per
+:meth:`~app.services.stix.stix_service.StixService.fetch_bundle_raw`). The
+original bytes are written once to the bundle store
+(:mod:`app.services.stix.bundle_store`) and the download URL, SHA-256 and file
+path are recorded on the package row. The service then derives its structured content (type counts, campaigns, techniques per
 campaign, actors and actor→campaign attributions) through the pure derivations of
 :class:`~app.services.stix.stix_service.StixService` and persists it inside a
 single transaction. Re-persisting a version is idempotent: the row in
@@ -29,7 +31,9 @@ _Requirements: 1.1, 1.3, 1.4, 1.6, 2.1, 2.2, 2.3, 2.4, 4.6, 7.1, 9.2, 10.1, 10.3
 
 from __future__ import annotations
 
+import json
 import logging
+from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from pydantic import BaseModel
@@ -40,11 +44,17 @@ from app.models.domain import (
     StixActor,
     StixActorCampaign,
     StixCampaign,
+    StixCampaignSoftware,
     StixCampaignTechnique,
+    StixCampaignVulnerability,
     StixPackage,
+    StixTechnique,
     StixTypeCount,
+    StixVulnerability,
     _utcnow,
 )
+from app.services.ai.campaign_platform import platforms_by_technique_id
+from app.services.stix.bundle_store import BundleStore, get_bundle_store
 from app.services.stix.stix_service import StixService
 
 logger = logging.getLogger(__name__)
@@ -116,8 +126,12 @@ class StixPersistenceService:
         stix_service: StixService | None = None,
         *,
         vector_indexer: StixVectorIndexer | None = None,
+        bundle_store: BundleStore | None = None,
     ) -> None:
         self._session = session
+        # Where the original bundle bytes are kept; defaults to the configured
+        # ``stix_bundle_dir`` when first needed.
+        self._bundle_store = bundle_store
         self._stix_service = stix_service if stix_service is not None else StixService()
         # Optional Vector_Store indexer invoked after a successful commit so the
         # persisted version is also a Pipeline_Input in the vector store
@@ -126,10 +140,12 @@ class StixPersistenceService:
         self._vector_indexer = vector_indexer
 
     def download_and_persist(self, version: str) -> StixPackagePersistedResult:
-        """Download the bundle into memory and persist it, idempotently.
+        """Download the bundle, keep its original bytes and persist it, idempotently.
 
-        The single network egress is :meth:`StixService.fetch_bundle` (which
-        validates the version first). The bundle never touches the disk. A failed
+        The single network egress is :meth:`StixService.fetch_bundle_raw` (which
+        validates the version first). The original bytes are saved in the bundle
+        store as ``<sha256>.json`` and ``source_url``, ``sha256`` and
+        ``bundle_path`` are written on the ``stix_packages`` row. A failed
         download raises :class:`~app.services.stix.stix_service.StixDownloadError`
         before anything is written; a failed write rolls the session back.
 
@@ -140,18 +156,71 @@ class StixPersistenceService:
             A :class:`StixPackagePersistedResult` with ``downloaded=True`` and
             ``persisted=True`` on success.
         """
-        bundle = self._stix_service.fetch_bundle(version)
-        return self.persist_bundle(version, bundle)
+        downloaded = self._stix_service.fetch_bundle_raw(version)
+        # Keep the original bytes before touching the database, so the row never
+        # points to a file that was not written (Req. 3.1, 3.2).
+        store = self._bundle_store if self._bundle_store is not None else get_bundle_store()
+        stored = store.save(downloaded.raw)
+        provenance = {
+            "source_url": downloaded.source_url,
+            "sha256": stored.sha256,
+            "bundle_path": str(stored.path),
+        }
+        return self._derive_and_write(version, downloaded.bundle, provenance=provenance)
+
+    def rederive_from_stored_bundle(self, version: str) -> StixPackagePersistedResult:
+        """Re-derive and persist an already-persisted version from its kept bundle.
+
+        Never downloads. The bytes come from the bundle store by the row's
+        ``sha256`` (falling back to ``bundle_path``). The write reuses the
+        delete-and-insert path (single commit, idempotent) and leaves the
+        provenance columns untouched. Vectors are not re-indexed: the campaigns
+        are unchanged, only the derived software/vulnerability content is new.
+
+        Raises:
+            FileNotFoundError: the package row or its kept bundle is missing.
+        """
+        package = self._session.execute(
+            select(StixPackage).where(StixPackage.version == version)
+        ).scalar_one_or_none()
+        if package is None:
+            raise FileNotFoundError(f"STIX package v{version} is not persisted")
+        raw: bytes | None = None
+        if package.sha256:
+            store = self._bundle_store if self._bundle_store is not None else get_bundle_store()
+            try:
+                raw = store.open(package.sha256)
+            except (FileNotFoundError, ValueError):
+                raw = None
+        if raw is None and package.bundle_path:
+            raw = Path(package.bundle_path).read_bytes()
+        if raw is None:
+            raise FileNotFoundError(f"no kept bundle for STIX package v{version}")
+        bundle = json.loads(raw)
+        if not isinstance(bundle, dict):
+            raise ValueError(f"kept bundle for STIX package v{version} is not a JSON object")
+        return self._derive_and_write(version, bundle, index_vectors=False)
 
     def persist_bundle(self, version: str, bundle: dict) -> StixPackagePersistedResult:
-        """Persist an in-memory ``bundle`` for ``version`` (no network access)."""
+        """Persist an in-memory ``bundle`` for ``version`` (no network access).
+
+        No original bytes are available here, so the provenance columns of an
+        existing package row are left as they are.
+        """
         return self._derive_and_write(version, bundle)
 
     # ------------------------------------------------------------------
     # Transactional derivation + write
     # ------------------------------------------------------------------
 
-    def _derive_and_write(self, version: str, bundle: dict) -> StixPackagePersistedResult:
+    def _derive_and_write(
+        self,
+        version: str,
+        bundle: dict,
+        *,
+        provenance: dict[str, str] | None = None,
+        index_vectors: bool = True,
+    ) -> StixPackagePersistedResult:
         """Derive the structured content from ``bundle`` and write it.
 
         Derives the per-type counts, the campaigns, the techniques a campaign
@@ -176,6 +245,14 @@ class StixPersistenceService:
         techniques_by_campaign = self._derive_campaign_techniques(bundle)
         # Rich per-campaign fields (external_id, aliases, first/last seen).
         details_by_campaign = self._derive_campaign_details(bundle)
+        # `x_mitre_platforms` per ATT&CK id (lowercased), stored on each technique row.
+        platforms_by_technique = self._derive_technique_platforms(bundle)
+        # Full technique catalog (every attack-pattern, revoked/deprecated flagged).
+        technique_catalog = self._derive_technique_catalog(bundle)
+        # Software each campaign uses, and the package's vulnerabilities with
+        # their campaign links.
+        software_by_campaign = self._stix_service._derive_campaign_software(bundle)
+        vulnerabilities, vulnerability_links = self._stix_service._derive_vulnerabilities(bundle)
 
         # --- Single transaction --------------------------------------------
         # Any failure after the bundle is available rolls the session back —
@@ -189,13 +266,20 @@ class StixPersistenceService:
                 adversaries=adversaries,
                 techniques_by_campaign=techniques_by_campaign,
                 details_by_campaign=details_by_campaign,
+                platforms_by_technique=platforms_by_technique,
+                technique_catalog=technique_catalog,
+                software_by_campaign=software_by_campaign,
+                vulnerabilities=vulnerabilities,
+                vulnerability_links=vulnerability_links,
+                provenance=provenance,
             )
         except Exception:
             self._session.rollback()
             raise
         # Commit confirmed: index the just-committed campaigns into the
         # Vector_Store (best-effort, never affects ``persisted`` — Req. 10.6).
-        self._index_into_vector_store(version)
+        if index_vectors:
+            self._index_into_vector_store(version)
         return result
 
     def _index_into_vector_store(self, version: str) -> None:
@@ -218,6 +302,12 @@ class StixPersistenceService:
         adversaries: Any,
         techniques_by_campaign: dict[str, list[dict[str, Any]]],
         details_by_campaign: dict[str, dict[str, Any]],
+        platforms_by_technique: dict[str, list[str]],
+        technique_catalog: list[dict[str, Any]],
+        software_by_campaign: dict[str, list[dict[str, Any]]] | None = None,
+        vulnerabilities: list[dict[str, Any]] | None = None,
+        vulnerability_links: dict[str, list[str]] | None = None,
+        provenance: dict[str, str] | None = None,
     ) -> StixPackagePersistedResult:
         """Write the derived content in a single transaction (rollback-wrapped).
 
@@ -246,6 +336,10 @@ class StixPersistenceService:
             self._clear_package_content(package.id)
             package.name = f"Enterprise ATT&CK v{version}"
             package.downloaded_at = _utcnow()
+        if provenance is not None:
+            package.source_url = provenance["source_url"]
+            package.sha256 = provenance["sha256"]
+            package.bundle_path = provenance["bundle_path"]
         # Flush so the package id is assigned (fresh insert) and the deletes are
         # applied, all still inside the same open transaction. The package id is
         # then usable as the foreign key of the child rows.
@@ -287,6 +381,10 @@ class StixPersistenceService:
         # Flush so campaign ids are assigned before wiring techniques/actors.
         self._session.flush()
 
+        # Full technique catalog of the package (one row per ATT&CK id).
+        for technique in technique_catalog:
+            self._session.add(StixTechnique(package_id=package.id, **technique))
+
         # Techniques per campaign (unique per campaign_id + technique_id).
         for campaign_stix_id, techniques in techniques_by_campaign.items():
             campaign_row = campaign_row_by_stix_id.get(campaign_stix_id)
@@ -305,6 +403,62 @@ class StixPersistenceService:
                         technique_name=technique.get("technique_name"),
                         tactic=technique.get("tactic"),
                         description=technique.get("description"),
+                        platforms=platforms_by_technique.get(technique_id),
+                    )
+                )
+
+        # Software each campaign uses (unique per campaign_id + stix_id).
+        for campaign_stix_id, software_items in (software_by_campaign or {}).items():
+            campaign_row = campaign_row_by_stix_id.get(campaign_stix_id)
+            if campaign_row is None:
+                continue
+            seen_software_ids: set[str] = set()
+            for software in software_items:
+                software_stix_id = software.get("stix_id")
+                if not isinstance(software_stix_id, str) or software_stix_id in seen_software_ids:
+                    continue
+                seen_software_ids.add(software_stix_id)
+                self._session.add(
+                    StixCampaignSoftware(
+                        campaign_id=campaign_row.id,
+                        stix_id=software_stix_id,
+                        stix_type=software["stix_type"],
+                        name=software["name"],
+                        description=software.get("description"),
+                    )
+                )
+
+        # Vulnerabilities of the package and their campaign links.
+        vulnerability_row_by_stix_id: dict[str, StixVulnerability] = {}
+        for vulnerability in vulnerabilities or []:
+            vulnerability_stix_id = vulnerability["stix_id"]
+            if vulnerability_stix_id in vulnerability_row_by_stix_id:
+                continue
+            vulnerability_row = StixVulnerability(
+                package_id=package.id,
+                stix_id=vulnerability_stix_id,
+                name=vulnerability["name"],
+                description=vulnerability.get("description"),
+                cve_ids=list(vulnerability.get("cve_ids") or []),
+            )
+            self._session.add(vulnerability_row)
+            vulnerability_row_by_stix_id[vulnerability_stix_id] = vulnerability_row
+        # Flush so vulnerability ids are assigned before linking them.
+        self._session.flush()
+        for campaign_stix_id, linked_ids in (vulnerability_links or {}).items():
+            campaign_row = campaign_row_by_stix_id.get(campaign_stix_id)
+            if campaign_row is None:
+                continue
+            seen_vulnerability_ids: set[int] = set()
+            for linked_id in linked_ids:
+                vulnerability_row = vulnerability_row_by_stix_id.get(linked_id)
+                if vulnerability_row is None or vulnerability_row.id in seen_vulnerability_ids:
+                    continue
+                seen_vulnerability_ids.add(vulnerability_row.id)
+                self._session.add(
+                    StixCampaignVulnerability(
+                        campaign_id=campaign_row.id,
+                        vulnerability_id=vulnerability_row.id,
                     )
                 )
 
@@ -385,6 +539,12 @@ class StixPersistenceService:
 
         # Grandchildren first (they reference campaigns/actors).
         if campaign_ids:
+            self._session.query(StixCampaignVulnerability).filter(
+                StixCampaignVulnerability.campaign_id.in_(campaign_ids)
+            ).delete(synchronize_session=False)
+            self._session.query(StixCampaignSoftware).filter(
+                StixCampaignSoftware.campaign_id.in_(campaign_ids)
+            ).delete(synchronize_session=False)
             self._session.query(StixCampaignTechnique).filter(
                 StixCampaignTechnique.campaign_id.in_(campaign_ids)
             ).delete(synchronize_session=False)
@@ -397,6 +557,13 @@ class StixPersistenceService:
         self._session.query(StixTypeCount).filter(StixTypeCount.package_id == package_id).delete(
             synchronize_session=False
         )
+        self._session.query(StixTechnique).filter(StixTechnique.package_id == package_id).delete(
+            synchronize_session=False
+        )
+        # Vulnerabilities after their campaign links (removed above).
+        self._session.query(StixVulnerability).filter(
+            StixVulnerability.package_id == package_id
+        ).delete(synchronize_session=False)
         self._session.query(StixCampaign).filter(StixCampaign.package_id == package_id).delete(
             synchronize_session=False
         )
@@ -535,3 +702,143 @@ class StixPersistenceService:
             )
 
         return details
+
+    @staticmethod
+    def _derive_technique_platforms(bundle: dict[str, Any]) -> dict[str, list[str]]:
+        """Map each ATT&CK id to the lowercased, trimmed ``x_mitre_platforms``.
+
+        Uses the non-revoked, non-deprecated attack-pattern when the bundle holds
+        several objects with the same ATT&CK id. Ids without platform data are
+        omitted (their column stays NULL).
+        """
+        objects = bundle.get("objects")
+        if not isinstance(objects, list):
+            return {}
+        technique_ids = {
+            attack_id
+            for obj in objects
+            if isinstance(obj, dict)
+            and obj.get("type") == "attack-pattern"
+            and (attack_id := StixService._extract_external_id(obj)) is not None
+        }
+        result: dict[str, list[str]] = {}
+        for attack_id, platforms in platforms_by_technique_id(bundle, technique_ids).items():
+            cleaned: list[str] = []
+            for value in platforms:
+                name = value.strip().lower()
+                if name and name not in cleaned:
+                    cleaned.append(name)
+            if cleaned:
+                result[attack_id] = cleaned
+        return result
+
+    def backfill_platforms(self, version: str, bundle: dict) -> int:
+        """Fill ``platforms`` of the stored technique rows of ``version`` from ``bundle``.
+
+        Updates rows in place (no delete, no re-insert) and commits once. Returns
+        the number of technique rows that now hold platforms. Idempotent.
+        """
+        package = self._session.execute(
+            select(StixPackage).where(StixPackage.version == version)
+        ).scalar_one_or_none()
+        if package is None:
+            return 0
+        platforms_map = self._derive_technique_platforms(bundle)
+        rows = (
+            self._session.execute(
+                select(StixCampaignTechnique)
+                .join(StixCampaign, StixCampaign.id == StixCampaignTechnique.campaign_id)
+                .where(StixCampaign.package_id == package.id)
+            )
+            .scalars()
+            .all()
+        )
+        updated = 0
+        for row in rows:
+            platforms = platforms_map.get(row.technique_id)
+            if platforms is not None:
+                row.platforms = platforms
+                updated += 1
+        self._session.commit()
+        return updated
+
+    @staticmethod
+    def _derive_technique_catalog(bundle: dict[str, Any]) -> list[dict[str, Any]]:
+        """Parse every `attack-pattern` of `bundle` into `stix_techniques` values.
+
+        One entry per ATT&CK id. When several attack-patterns share an id, the
+        non-revoked, non-deprecated one is kept (the first one otherwise), the same
+        preference as `platforms_by_technique_id`. Platforms come from
+        :meth:_derive_technique_platforms (None when absent).
+        """
+        objects = bundle.get("objects")
+        if not isinstance(objects, list):
+            return []
+        platforms_map = StixPersistenceService._derive_technique_platforms(bundle)
+        chosen: dict[str, tuple[bool, dict[str, Any]]] = {}
+        for obj in objects:
+            if not isinstance(obj, dict) or obj.get("type") != "attack-pattern":
+                continue
+            attack_id = StixService._extract_external_id(obj)
+            if attack_id is None:
+                continue
+            revoked = bool(obj.get("revoked"))
+            deprecated = bool(obj.get("x_mitre_deprecated"))
+            active = not (revoked or deprecated)
+            previous = chosen.get(attack_id)
+            if previous is not None and not (active and not previous[0]):
+                continue
+            raw_name = obj.get("name")
+            raw_description = obj.get("description")
+            tactics: list[str] = []
+            phases = obj.get("kill_chain_phases")
+            if isinstance(phases, list):
+                for phase in phases:
+                    phase_name = phase.get("phase_name") if isinstance(phase, dict) else None
+                    if isinstance(phase_name, str) and phase_name and phase_name not in tactics:
+                        tactics.append(phase_name)
+            chosen[attack_id] = (
+                active,
+                {
+                    "technique_id": attack_id,
+                    "name": raw_name if isinstance(raw_name, str) and raw_name else attack_id,
+                    "description": raw_description if isinstance(raw_description, str) else None,
+                    "tactics": tactics,
+                    "platforms": platforms_map.get(attack_id),
+                    "is_subtechnique": bool(obj.get("x_mitre_is_subtechnique")) or "." in attack_id,
+                    "revoked": revoked,
+                    "deprecated": deprecated,
+                },
+            )
+        return [values for _, values in chosen.values()]
+
+    def backfill_techniques(self, version: str, bundle: dict) -> int:
+        """Insert or update the `stix_techniques` rows of an already persisted package.
+
+        Touches no other child row and commits once. Returns the number of rows
+        written (inserted or updated); 0 when the package does not exist. Idempotent.
+        """
+        package = self._session.execute(
+            select(StixPackage).where(StixPackage.version == version)
+        ).scalar_one_or_none()
+        if package is None:
+            return 0
+        existing = {
+            row.technique_id: row
+            for row in self._session.execute(
+                select(StixTechnique).where(StixTechnique.package_id == package.id)
+            )
+            .scalars()
+            .all()
+        }
+        written = 0
+        for values in self._derive_technique_catalog(bundle):
+            row = existing.get(values["technique_id"])
+            if row is None:
+                self._session.add(StixTechnique(package_id=package.id, **values))
+            else:
+                for key, value in values.items():
+                    setattr(row, key, value)
+            written += 1
+        self._session.commit()
+        return written

@@ -9,8 +9,17 @@ import { cn } from "@/lib/utils"
 /** Profile list, selection, checks of the selected profile and the recheck button. */
 export function LlmPanel() {
   const { t } = useTranslation("llm")
-  const { profiles, selectedId, localDiscovery, preflight, preflightError, rechecking, select, recheck } =
-    useLlmStatus()
+  const {
+    profiles,
+    selectedId,
+    localDiscovery,
+    workDiscovery,
+    preflight,
+    preflightError,
+    rechecking,
+    select,
+    recheck,
+  } = useLlmStatus()
 
   const showVpnHint = preflight?.hints.includes("vpn") ?? false
 
@@ -65,6 +74,9 @@ export function LlmPanel() {
 
       {localDiscovery === "ollama_down" && (
         <p className="text-xs text-muted-foreground">{t("panel.ollamaDown")}</p>
+      )}
+      {workDiscovery === "work_server_unreachable" && (
+        <p className="text-xs text-muted-foreground">{t("panel.workServerUnreachable")}</p>
       )}
 
       <div aria-live="polite" className="space-y-2">

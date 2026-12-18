@@ -65,6 +65,28 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     except Exception:
         logger.exception("startup reconciliation failed; continuing")
 
+    # Sweep the lab resources of terminal Runs, reconcile the leases and log the lab
+    # configuration drift. Runs after the orphan reconciliation (which makes orphan Runs
+    # terminal) and never blocks startup (Req. 14.7, 19.12).
+    try:
+        import asyncio
+
+        from app.services.environment.lab_teardown import reconcile_lab_at_startup
+
+        await asyncio.to_thread(reconcile_lab_at_startup, SessionLocal)
+    except Exception:
+        logger.exception("lab startup sweep failed; continuing")
+
+    # Prune old tracked images after the lab reconciliation, when enabled (Req. 15.6).
+    try:
+        import asyncio
+
+        from app.services.environment.image_pruner import run_prune_on_startup
+
+        await asyncio.to_thread(run_prune_on_startup, get_settings(), SessionLocal)
+    except Exception:
+        logger.exception("startup image prune failed; continuing")
+
     orchestrator = IngestionOrchestrator(SessionLocal, build_default_runners())
     app.state.ingestion = orchestrator
     if ingest_on_start_enabled():

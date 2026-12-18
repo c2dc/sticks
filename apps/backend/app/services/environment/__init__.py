@@ -91,9 +91,6 @@ from app.services.environment.resource_gate import (
     build_resource_plan,
 )
 from app.services.environment.topology_builder import (
-    HOST_CONTAINERS,
-    HOST_ROLES,
-    NETWORK_MEMBERS,
     HostView,
     NetworkView,
     TopologyResponse,
@@ -101,16 +98,11 @@ from app.services.environment.topology_builder import (
     build_mermaid,
     build_networks,
     compose_path,
-    container_names,
-    ips_for_host,
 )
 
 __all__ = [
     "DEFAULT_MAX_LINES",
-    "HOST_CONTAINERS",
     # topology_builder (reusable pure construction)
-    "HOST_ROLES",
-    "NETWORK_MEMBERS",
     # measurement (procedural-sufficiency measurement + report — the execution phase, task 8.3)
     "AbilityMeasurementResult",
     # provisioner (seam + the environment phase DTOs + curation)
@@ -172,7 +164,5 @@ __all__ = [
     "build_resource_plan",
     "check_health",
     "compose_path",
-    "container_names",
     "inspect_health",
-    "ips_for_host",
 ]

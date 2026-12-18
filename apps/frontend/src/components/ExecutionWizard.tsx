@@ -8,6 +8,7 @@ import {
   Network,
   Play,
   Rocket,
+  Search,
   Terminal,
   type LucideIcon,
   Workflow,
@@ -45,6 +46,7 @@ function headerPhase(
 }
 
 const PHASE_ICONS: Record<string, LucideIcon> = {
+  intel: Search,
   operationalization: Terminal,
   flow: Workflow,
   environment: Container,

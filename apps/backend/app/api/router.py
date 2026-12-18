@@ -10,6 +10,7 @@ from __future__ import annotations
 from fastapi import APIRouter
 
 from app.api import (
+    admin_lab,
     ai,
     audit,
     campaigns,
@@ -39,3 +40,4 @@ api_router.include_router(threat_intel.router)
 api_router.include_router(operationalization.router)
 api_router.include_router(ingestion.router)
 api_router.include_router(llm.router)
+api_router.include_router(admin_lab.router)

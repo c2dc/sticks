@@ -65,6 +65,7 @@ from app.services.environment.provisioner import (
     IsolationSummary,
     ProvisionedEnvironment,
     SubphaseSummary,
+    TargetView,
 )
 
 _SLUG = "ai-isolation-prop"
@@ -134,12 +135,18 @@ class _IsolationOnlyPipeline:
         params: EnvironmentParameters,
         *,
         on_log: Callable[[LogLine], None] = lambda _l: None,
+        context: object | None = None,
     ) -> ProvisionedEnvironment:
         failed = None if self._isolation.approved else "verificar_isolamento"
         return ProvisionedEnvironment(
             campaign_id=params.campaign_id,
             platform=EnvironmentPlatform.CONTAINER,
             target_containers=self._containers,
+            # ``ready`` also requires every registered target ``isolated_verified``.
+            targets=[
+                TargetView(role_key=f"t{i}", container_name=c, status="isolated_verified")
+                for i, c in enumerate(self._containers)
+            ],
             compose_file="docker/docker-compose.yml",
             health=HealthSummary(
                 approved=True,

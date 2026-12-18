@@ -1,8 +1,15 @@
 {
   "landing": {
     "title": "Emulate real adversary campaigns, safely",
-    "subtitle": "From STIX threat intelligence to contained emulation: pick a base, explore campaigns and actors, and replay the adversary's journey in an isolated environment.",
-    "cta": "Start campaign"
+    "subtitle": "Run a campaign in an isolated environment or analyze the STIX data.",
+    "start": {
+      "title": "Start campaign",
+      "description": "Pick a base and a campaign and replay the adversary's journey."
+    },
+    "analysis": {
+      "title": "Data analysis",
+      "description": "See rankings and how much of each STIX version runs in a container."
+    }
   },
   "dashboard": {
     "title": "Base intelligence",

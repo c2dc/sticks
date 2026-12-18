@@ -41,9 +41,17 @@ _Requirements: 3.1, 3.2, 8.2_
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import os
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Protocol, runtime_checkable
+
+from app.services.environment.build_cache import (
+    BuildCachePolicy,
+    DockerImageLabelReader,
+    ReuseDecision,
+)
 
 # ---------------------------------------------------------------------------
 # Typed DTOs emitted by the seam (task 1.1)
@@ -255,12 +263,20 @@ class ComposeExecutor(Protocol):
         """
         ...
 
-    def create_network(self, network: str, *, on_log: Callable[[LogLine], None]) -> CommandResult:
+    def create_network(
+        self,
+        network: str,
+        *,
+        on_log: Callable[[LogLine], None],
+        labels: Mapping[str, str] | None = None,
+    ) -> CommandResult:
         """``docker network create <network>`` — create the ephemeral egress network.
 
         A **provisioning action** used by subphase build_online to create the egress
         bridge before attaching a target to it. Idempotent (an already-existing
         network is treated as success). ``network`` is a backend constant.
+        ``labels`` (optional) become ``--label key=value`` flags, so the per-Run
+        Egress_Network is discoverable by label.
         """
         ...
 
@@ -268,7 +284,7 @@ class ComposeExecutor(Protocol):
         """``docker network rm <network>`` — remove an ephemeral network (teardown).
 
         A **teardown action** used by the execution phase deprovision to sweep the
-        ephemeral egress network (``EGRESS_NETWORK``) that subphase build_online may have
+        ephemeral egress network (``sticks-egress-r<run_id>``) that subphase build_online may have
         created and that could have **survived an error** (Req. 10.2). It is a
         best-effort cleanup: a *not-found* network (already gone) is **not** a
         residue — the deprovision treats it as success. ``network`` is a backend
@@ -295,7 +311,7 @@ class ComposeExecutor(Protocol):
 
 # Lab-attack service names in the curated ``docker/docker-compose.yml`` — the
 # compose **service keys** (not the ``container_name``). The executor's ``up``
-# names EXPLICITLY only these four services, so the Pipeline_UI application layer
+# names EXPLICITLY only these two attacker services (targets are created per Run by the backend), so the Pipeline_UI application layer
 # is never brought up alongside: the ``containers`` profile
 # (``frontend``/``backend``) only comes up under ``--profile containers``, and
 # ``postgres`` (the application database) is never named here (Req. 3.4).
@@ -306,8 +322,6 @@ class ComposeExecutor(Protocol):
 LAB_SERVICES: tuple[str, ...] = (
     "caldera-attacker",
     "kali-attacker",
-    "nginx-target",
-    "mariadb-target",
 )
 
 # **Stable** image name per lab service (Req. 11.4). Mirrors the ``image:`` pinned
@@ -317,8 +331,6 @@ LAB_SERVICES: tuple[str, ...] = (
 LAB_IMAGES: dict[str, str] = {
     "caldera-attacker": "sticks-caldera-attacker:latest",
     "kali-attacker": "sticks-kali-attacker:latest",
-    "nginx-target": "sticks-nginx-target:latest",
-    "mariadb-target": "sticks-mariadb-target:latest",
 }
 
 # **Caldera is the fixed, audited execution engine (C2)** — not an agent decision
@@ -349,6 +361,29 @@ LAB_IMAGES: dict[str, str] = {
 # machinery: the behavior above is the already-implemented ``up``/``down`` path;
 # this constant and docstring only **document and preserve** the contract so the
 # audit trace and future readers can point at the fixed engine explicitly.
+#: Build context and Dockerfile name of each lab service, relative to the compose
+#: file's directory. Mirrors the ``build:`` entries of ``docker/docker-compose.yml``
+#: (backend constants, never from user input).
+BUILD_CONTEXTS: dict[str, tuple[str, str]] = {
+    "caldera-attacker": (".docker/caldera", "Dockerfile"),
+    "kali-attacker": (".docker/kali", "Dockerfile"),
+}
+
+#: Repository-root ``.env`` (``apps/backend/app/services/environment`` is five levels below
+#: the root). Compose and the backend read the same file, so the Lab_Range_Settings
+#: (``STICKS_ATTACKER_PLANE_SUBNET`` and friends) cannot diverge between them. A subnet
+#: remap belongs here, not in a compose override file.
+ROOT_ENV_FILE: Path = Path(__file__).resolve().parents[5] / ".env"
+
+#: Step name of the build-cache decision lines (one per image, Req. 13.8).
+CACHE_DECISION_STEP: str = "cache_decision"
+
+
+def build_hash_env_name(service: str) -> str:
+    """``STICKS_BUILD_HASH_<SERVICE>``: uppercase, ``-`` becomes ``_`` (valid in compose ``${...}``)."""
+    return "STICKS_BUILD_HASH_" + service.upper().replace("-", "_")
+
+
 #: Step name of the image build, separate from ``subir_conteineres`` (the ``up``).
 BUILD_STEP: str = "construir_imagens"
 
@@ -394,24 +429,42 @@ class DockerComposeExecutor:
         self,
         *,
         docker_bin: str = "docker",
-        image_exists: Callable[[str], bool] | None = None,
+        cache_policy: BuildCachePolicy | None = None,
+        on_cache_decision: Callable[[str, ReuseDecision], None] | None = None,
+        env_file: Path | None = None,
     ) -> None:
-        """Assemble the executor with the ``docker`` binary and the image check.
+        """Assemble the executor with the ``docker`` binary and the build cache policy.
 
         Args:
             docker_bin: The Docker executable to invoke (default ``"docker"``). The
                 compose path and the service names remain backend constants, never
                 from user input.
-            image_exists: Read-only predicate ``(image_name) -> bool`` that tells
-                whether an image already exists in the local Docker Engine (Req.
-                11.1). Default: :meth:`_image_exists_docker` (via ``docker image
-                inspect``). The tests inject a *fake* to exercise reuse/build
-                without a daemon.
+            cache_policy: The build-context hash cache (Decision D) that decides,
+                per image, between reuse and rebuild. Default: a
+                :class:`BuildCachePolicy` reading labels through ``docker_bin``.
+                The tests inject one with a fake label reader.
+            on_cache_decision: Optional ``(image_ref, decision)`` callback invoked
+                for every decision, so the caller can record it (Req. 13.8).
+            env_file: The ``.env`` passed to compose as ``--env-file`` when it exists
+                (default: the repository-root ``.env``).
         """
         self._docker_bin = docker_bin
-        self._image_exists: Callable[[str], bool] = (
-            image_exists if image_exists is not None else self._image_exists_docker
+        self._env_file = env_file if env_file is not None else ROOT_ENV_FILE
+        self._cache_policy: BuildCachePolicy = (
+            cache_policy
+            if cache_policy is not None
+            else BuildCachePolicy(read_image_label=DockerImageLabelReader(docker_bin))
         )
+        self._on_cache_decision = on_cache_decision
+        #: Decisions of the latest :meth:`up`, keyed by image reference.
+        self.last_cache_decisions: dict[str, ReuseDecision] = {}
+
+    def _compose_prefix(self, compose_file: str) -> list[str]:
+        """``docker compose [--env-file <root .env>] -f <compose_file>`` (env file only if it exists)."""
+        argv = [self._docker_bin, "compose"]
+        if self._env_file.is_file():
+            argv += ["--env-file", str(self._env_file)]
+        return [*argv, "-f", compose_file]
 
     def up(self, compose_file: str, *, on_log: Callable[[LogLine], None]) -> CommandResult:
         """``docker compose -f <compose_file> up -d --wait <lab services>``.
@@ -429,31 +482,45 @@ class DockerComposeExecutor:
         Returns:
             The :class:`CommandResult` with the exit code and the emitted lines.
         """
-        # Conditional build (Req. 11.1-11.3): reuses the already-built images and
-        # only builds the services whose image is missing. Images present -> up
-        # --no-build (no internet/rebuild); some missing -> build the missing ones
-        # and then up.
-        missing = [
-            service for service in LAB_SERVICES if not self._image_exists(LAB_IMAGES[service])
-        ]
+        # Conditional build (Decision D, Req. 13): an image is reused only when its
+        # ``sticks.build_hash`` label equals the Build_Hash of the current build
+        # context; a missing image/label, a different hash or an uncomputable hash
+        # rebuilds. The hash is computed BEFORE the build and handed to compose
+        # through ``STICKS_BUILD_HASH_<SERVICE>``.
         lines: list[LogLine] = []
-        # One ``build`` per missing service, under its own step and with a time
+        self.last_cache_decisions = {}
+        to_build: list[tuple[str, ReuseDecision]] = []
+        compose_dir = Path(compose_file).resolve().parent
+        for service in LAB_SERVICES:
+            image = LAB_IMAGES[service]
+            context_rel, dockerfile_name = BUILD_CONTEXTS[service]
+            context_dir = compose_dir / context_rel
+            decision = self._cache_policy.decide(
+                image, context_dir, context_dir / dockerfile_name, {}
+            )
+            self.last_cache_decisions[image] = decision
+            record = LogLine(
+                step=CACHE_DECISION_STEP,
+                stream="info",
+                text=(f"image={image} action={decision.action} reason={decision.reason}"),
+            )
+            lines.append(record)
+            on_log(record)
+            if self._on_cache_decision is not None:
+                self._on_cache_decision(image, decision)
+            if decision.action == "rebuild":
+                to_build.append((service, decision))
+        # One ``build`` per service to rebuild, under its own step and with a time
         # limit, so a failure names the service that failed and is told apart from
         # a failure of the ``up``.
-        for service in missing:
-            build_argv = [
-                self._docker_bin,
-                "compose",
-                "-f",
-                compose_file,
-                "build",
-                service,
-            ]
+        for service, decision in to_build:
+            build_argv = [*self._compose_prefix(compose_file), "build", service]
             build = self._run(
                 build_argv,
                 step=BUILD_STEP,
                 on_log=on_log,
                 timeout=BUILD_TIMEOUT_SECONDS,
+                env={build_hash_env_name(service): decision.current_hash or ""},
             )
             lines.extend(build.lines)
             if build.code != 0:
@@ -474,10 +541,7 @@ class DockerComposeExecutor:
                 return CommandResult(code=build.code, lines=lines)
 
         up_argv = [
-            self._docker_bin,
-            "compose",
-            "-f",
-            compose_file,
+            *self._compose_prefix(compose_file),
             "up",
             "-d",
             "--wait",
@@ -507,11 +571,10 @@ class DockerComposeExecutor:
         # ``down`` WITHOUT ``--rmi`` and WITHOUT ``-v``: stops/removes the project
         # containers and network, but PRESERVES the built/reused images, so the
         # next campaign reuses them without a new build (Req. 8.2, 11.6).
+        # ``down`` names the attackers but is a plain ``down``: backend-created
+        # networks are not compose resources, so compose does not touch them.
         argv = [
-            self._docker_bin,
-            "compose",
-            "-f",
-            compose_file,
+            *self._compose_prefix(compose_file),
             "down",
             # Named explicitly, like ``up``: the compose project also holds
             # ``sticks-postgres``, which a bare ``down`` would remove too.
@@ -649,8 +712,14 @@ class DockerComposeExecutor:
         ]
         return self._run(full_argv, step="exec_in", on_log=on_log)
 
-    def create_network(self, network: str, *, on_log: Callable[[LogLine], None]) -> CommandResult:
-        """``docker network create --driver bridge <network>`` (argument-list form, no shell).
+    def create_network(
+        self,
+        network: str,
+        *,
+        on_log: Callable[[LogLine], None],
+        labels: Mapping[str, str] | None = None,
+    ) -> CommandResult:
+        """``docker network create --driver bridge [--label k=v ...] <network>`` (argument list, no shell).
 
         Creates the ephemeral egress network of subphase build_online — a **bridge**
         network (NOT ``internal: true``) that grants a single target controlled
@@ -675,8 +744,10 @@ class DockerComposeExecutor:
             "create",
             "--driver",
             "bridge",
-            network,
         ]
+        for key, value in (labels or {}).items():
+            argv += ["--label", f"{key}={value}"]
+        argv.append(network)
         result = self._run(argv, step="create_network", on_log=on_log)
         # Idempotent create: an already-existing network is the desired end-state
         # (it exists), not a failure. ``docker network create`` exits non-zero with
@@ -698,7 +769,7 @@ class DockerComposeExecutor:
         """``docker network rm <network>`` (argument-list form, no shell).
 
         Removes the ephemeral egress network during the execution phase deprovision
-        teardown — it sweeps :data:`~app.services.environment.egress.EGRESS_NETWORK`
+        teardown — it sweeps :func:`~app.services.environment.egress.egress_network_for`
         if it survived an error (Req. 10.2). ``network`` is a backend constant
         (never interpolated from end-user input); together with the absence of a
         shell this closes command injection (security steering). Each output line
@@ -723,27 +794,6 @@ class DockerComposeExecutor:
         ]
         return self._run(argv, step="remove_network", on_log=on_log)
 
-    def _image_exists_docker(self, image_name: str) -> bool:
-        """Tell whether ``image_name`` already exists in the local Docker Engine (read-only — Req. 11.1).
-
-        Uses ``docker image inspect <name>`` in the argument-list form (no shell):
-        ``returncode == 0`` when the image exists. Read-only inspection — it does
-        not create, pull or modify any image. A missing Docker
-        (``FileNotFoundError``) is treated as "image nonexistent" (fail-safe: it
-        leads to the build path, which then reports the absence of docker).
-        """
-        import subprocess
-
-        try:
-            r = subprocess.run(  # noqa: S603 -- fixed list, no shell
-                [self._docker_bin, "image", "inspect", image_name],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-        except FileNotFoundError:
-            return False
-        return r.returncode == 0
-
     def _run(
         self,
         argv: list[str],
@@ -751,6 +801,7 @@ class DockerComposeExecutor:
         step: str,
         on_log: Callable[[LogLine], None],
         timeout: float | None = None,
+        env: Mapping[str, str] | None = None,
     ) -> CommandResult:
         """Run ``argv`` (argument list, no shell) streaming the output through ``on_log``.
 
@@ -787,6 +838,7 @@ class DockerComposeExecutor:
                 stderr=subprocess.STDOUT,
                 text=True,
                 bufsize=1,  # line-buffered: delivers each line as soon as it comes
+                env={**os.environ, **env} if env else None,
             )
         except FileNotFoundError as exc:
             # Docker missing/unavailable: fail-closed with code != 0 and the cause

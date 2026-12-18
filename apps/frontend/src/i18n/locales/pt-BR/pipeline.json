@@ -34,6 +34,108 @@
       "techniquesUnit": "técnicas"
     }
   },
+  "analysis": {
+    "title": "Análise de dados",
+    "subtitle": "Explore uma versão STIX: visão geral, rankings e análise de execução.",
+    "back": "Voltar ao início",
+    "versionTitle": "Versão STIX",
+    "selectPrompt": "Escolha uma versão baixada para ver a análise.",
+    "selectedVersion": "Versão analisada: v{{version}}",
+    "emulability": {
+      "title": "Análise de execução",
+      "loading": "Carregando a análise de execução…",
+      "error": "Não foi possível carregar a análise de execução desta versão.",
+      "scope": {
+      "label": "Escopo das técnicas",
+      "all": "Todas as técnicas ativas",
+      "used": "Usadas por campanhas"
+    },
+    "scopeNote": "Escopo: todas as {{total}} técnicas ativas desta versão ({{used}} usadas por campanhas; técnicas revogadas ou obsoletas ficam de fora).",
+    "scopeNoteUsed": "Escopo: as {{total}} técnicas ativas usadas por pelo menos uma campanha desta versão (de {{all}} ativas; {{excluded}} revogadas ou obsoletas ficam de fora).",
+      "firmwareNote": "O ATT&CK Enterprise não tem uma plataforma explícita de firmware; dispositivos de rede e ESXi são o mais próximo.",
+      "unavailableTitle": "Sem dados de plataforma",
+      "unavailableBody": "Esta versão ainda não tem dados de plataforma, então os números de execução não estão disponíveis.",
+      "shareOfTotal": "{{percent}}% das técnicas",
+      "headline": {
+        "container": {
+          "label": "Roda em contêiner",
+          "hint": "Roda em um contêiner Linux."
+        },
+        "dispensable": {
+          "label": "Dispensáveis",
+          "hint": "Acontecem fora do alvo; não precisam de emulação."
+        },
+        "vm": {
+          "label": "Exigiriam uma VM",
+          "hint": "Precisam de um sistema que não roda em contêiner."
+        },
+        "outOfScope": {
+          "label": "Precisam de equipamento ou nuvem",
+          "hint": "Dispositivos de rede, nuvem e hipervisores."
+        }
+      },
+      "categories": {
+        "title": "Por categoria de alvo",
+        "windows_only": "Somente Windows",
+        "linux_capable": "Compatível com Linux",
+        "macos_only": "Somente macOS",
+        "network_devices": "Dispositivos de rede",
+        "hypervisor_esxi": "Hipervisor / ESXi",
+        "cloud_services": "Serviços de nuvem",
+        "pre_attack": "Pré-ATT&CK",
+        "windows_macos": "Windows/macOS, sem variante Linux",
+      "other_mixed": "Outras combinações de plataformas",
+      "otherCombinationsToggle": "Ver combinações ({{count}})",
+      "otherCombinationsNote": "Combinações de plataformas agrupadas em \"Outras combinações de plataformas\".",
+      "otherCombinationsEmpty": "Nenhuma outra combinação."
+      },
+      "reasons": {
+        "title": "Por motivo",
+        "empty": "Nenhuma técnica para classificar.",
+        "reasonColumn": "Motivo",
+        "kindColumn": "Resultado",
+        "countColumn": "Técnicas",
+        "blockingToggle": "Ver técnicas ({{count}})",
+        "linux_platform": "Tem variante para Linux",
+        "container_platform": "Tem variante para contêineres",
+        "pre_platform": "Fase pré-comprometimento (PRE)",
+        "social_engineering": "Engenharia social (envolve uma pessoa)",
+        "off_target_tactic": "Tática fora do alvo (reconhecimento ou desenvolvimento de recursos)",
+        "windows_only": "Somente Windows",
+        "macos_only": "Somente macOS",
+        "network_device": "Dispositivo de rede",
+        "hypervisor": "Hipervisor / ESXi",
+        "cloud_service": "Serviço de nuvem",
+        "no_linux_platform": "Sem plataforma Linux",
+        "platform_data_missing": "Sem dados de plataforma",
+        "platform_unknown_linux_family": "Plataforma desconhecida, família que roda em Linux"
+      },
+      "kinds": {
+        "container": "Contêiner",
+        "dispensable": "Dispensável",
+        "not_container": "Não roda em contêiner"
+      }
+    },
+    "compare": {
+      "title": "Comparar versões",
+      "loading": "Carregando a comparação…",
+      "error": "Não foi possível carregar a comparação de versões.",
+      "empty": "Nenhuma versão persistida.",
+    "scopeHint": "Em cada célula, o primeiro valor considera todas as técnicas ativas da versão e o segundo apenas as usadas por campanhas.",
+    "scopeAll": "Todas as técnicas ativas da versão",
+    "scopeUsed": "Técnicas usadas por campanhas",
+    "excluded": "{{count}} revogadas ou obsoletas de fora",
+      "unavailable": "Indisponível",
+      "selected": "selecionada",
+      "version": "Versão",
+      "techniques": "Técnicas",
+      "container": "Contêiner",
+      "dispensable": "Dispensáveis",
+      "vm": "VM",
+      "outOfScope": "Fora de escopo",
+      "containerShare": "% em contêiner"
+    }
+  },
   "campaign": {
     "listLabel": "Campanhas do bundle",
     "selecting": "Selecionando…",
@@ -55,9 +157,9 @@
     "count_one": "{{count}} campanha",
     "count_other": "{{count}} campanhas",
     "containerEmulability": {
-      "emulable": "Totalmente emulável em contêiner — executável de ponta a ponta",
-      "notEmulable": "Não totalmente emulável em contêiner — algumas técnicas não rodam em contêiner",
-      "notEmulableWithTechniques": "Não totalmente emulável em contêiner — técnicas bloqueantes: {{techniques}}"
+      "emulable": "Roda em contêiner de ponta a ponta",
+      "notEmulable": "Parte das técnicas não roda em contêiner",
+      "notEmulableWithTechniques": "Parte das técnicas não roda em contêiner: {{techniques}}"
     }
   },
   "input": {
@@ -84,16 +186,15 @@
     "working": "Estou trabalhando nisso…",
     "finalSummary": "Fechei a emulação após {{iterations}} iteração(ões).",
     "executionReport": "A emulação ofensiva rodou contra os alvos e o resultado real foi registrado.",
-    "evaluationRationale": "Justificativa do avaliador",
     "speech": {
+      "intel": "Pesquisei os softwares e as vulnerabilidades usados pela campanha {{campaign}}. Revise os achados e aprove para seguir aos comandos.",
       "flow": "Gerei o attack flow das técnicas da campanha {{campaign}}. Dê uma olhada e aprove ou gere outro fluxo de ataque.",
       "operationalization": "Estes são os comandos concretos disponíveis para cada técnica da campanha {{campaign}}. Revise-os e aprove para seguir ao fluxo de ataque.",
       "environment": "Ótimo. Projetei o ambiente isolado onde a campanha {{campaign}} será emulada com segurança. Aprove para executar a emulação.",
-      "execution": "Executei a emulação ofensiva da campanha {{campaign}} nos alvos e registrei o resultado real.",
       "evaluation": "Avaliei o resultado da execução da campanha {{campaign}}. Aqui está o veredito do avaliador."
     },
-    "generateFlow": "Gerar o fluxo de ataque",
     "generateAnotherFlow": "Gerar outro fluxo de ataque",
+    "approveIntel": "Aprovar Inteligência",
     "approveOperationalization": "Aprovar Comandos",
     "approveFlow": "Aprovar Fluxo",
     "approveEnvironment": "Aprovar Ambiente",
@@ -102,6 +203,7 @@
     "stillWorkingHintEnvironment": "Aguardando os contêineres do laboratório subirem e passarem nas verificações de saúde. Esta fase não chama o modelo de linguagem.",
     "waiting": {
       "elapsed": "{{seconds}}s decorridos",
+      "intel": "Agente de inteligência: lendo os softwares e as vulnerabilidades da base STIX e pesquisando versões via o modelo de linguagem configurado…",
       "orchestration": "Orquestrador: carregando o contexto da campanha e buscando experiência de outras campanhas antes de passar ao agente de operacionalização…",
       "operationalization": "Agente de operacionalização: resolvendo os parâmetros dos comandos do Atomic Red Team via o modelo de linguagem configurado…",
       "flow": "Agente de geração do fluxo de ataque: montando o grafo de técnicas e classificando sua proveniência via o modelo de linguagem configurado…",
@@ -175,8 +277,7 @@
     },
     "coverage": {
       "planned": "Cobertura planejada: {{coverage}}%",
-      "achieved": "Cobertura alcançada: {{coverage}}%",
-      "title": "Técnicas cobertas por esta execução"
+      "achieved": "Cobertura alcançada: {{coverage}}%"
     },
     "emulability": {
       "planned_emulable": "Planejada para ser emulada",
@@ -263,6 +364,7 @@
     "phaseName": {
       "ready": "Pronto para começar",
       "orchestration": "Orquestrador",
+      "intel": "Agente de inteligência",
       "flow": "Agente de geração do attack flow",
       "operationalization": "Agente de operacionalização",
       "environment": "Agente de ambiente",
@@ -354,6 +456,56 @@
         "egressLost": "Egresso perdido",
         "conclusive": "Conclusivo",
         "reason": "Motivo"
+      },
+      "steps": {
+        "title": "Etapas de provisionamento",
+        "description": "A ordem em que o ambiente é construído, dos alvos até a verificação de isolamento.",
+        "items": {
+          "start_containers": "Subir os contêineres atacantes",
+          "plan_targets": "Planejar os alvos",
+          "resolve_image": "Resolver a imagem do alvo",
+          "inspect_image": "Inspecionar a imagem",
+          "decide_preparation": "Decidir se a imagem precisa de preparo",
+          "prepare_target": "Preparar o alvo",
+          "plan_networks": "Planejar as redes",
+          "allocate_networks": "Alocar as sub-redes",
+          "create_networks": "Criar as redes",
+          "allocate_addresses": "Alocar os endereços dos alvos",
+          "create_targets": "Criar os alvos",
+          "bind_addresses": "Vincular os endereços aos comandos",
+          "wait_health": "Aguardar a saúde dos contêineres",
+          "load_abilities": "Carregar as abilities no Caldera",
+          "verify_isolation": "Verificar o isolamento",
+          "build_online": "Build online",
+          "close_egress": "Encerrar o egresso",
+          "reisolate": "Isolar novamente",
+          "verify_egress": "Verificar que o egresso foi perdido",
+          "setup_offline": "Aplicar a configuração offline"
+        }
+      },
+      "topology": {
+        "title": "Topologia do laboratório",
+        "loading": "Carregando a topologia do laboratório…",
+        "error": "Não foi possível carregar a topologia do laboratório.",
+        "noHosts": "Nenhum host para mostrar.",
+        "verification": {
+          "verified": "Verificada",
+          "unverifiable": "Não verificável",
+          "not_applicable": "Não se aplica"
+        },
+        "verificationHint": {
+          "verified": "O Docker Engine foi lido e o isolamento foi checado em um retrato ao vivo.",
+          "unverifiable": "Não foi possível ler o Docker Engine. Os hosts planejados são mostrados e o isolamento não é afirmado.",
+          "not_applicable": "Esta campanha ainda não tem uma execução com alvos."
+        },
+        "role": {
+          "attacker": "Atacante",
+          "target": "Alvo"
+        },
+        "source": {
+          "live": "ao vivo",
+          "planned": "planejado"
+        }
       }
     }
   },

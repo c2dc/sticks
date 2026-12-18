@@ -52,6 +52,7 @@ _Requirements: 2.3, 2.4, 2.5, 8.3, 9.3, 11.5_
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from app.models.enums import AgentPhase, TranslationSource
@@ -62,6 +63,10 @@ from app.services.environment.image_resolver import (
     ImageResolver,
     ImageUnavailableError,
     detect_target_os,
+)
+from app.services.environment.on_demand_install import (
+    PACKAGE_NAME_NEEDED_CAUSE,
+    PREPARATION_PROCEDURE_NEEDED_CAUSE,
 )
 from app.services.environment.operationalization import (
     EnvironmentParameters,
@@ -92,10 +97,12 @@ if TYPE_CHECKING:  # pragma: no cover - typing only, no import-time cost
     from app.models.domain import AgentPhaseOutput
     from app.services.ai.state import AgentState
     from app.services.environment.provisioner import CurationEnvironmentProvisioner
+    from app.services.environment.target_pipeline import TargetProvisioningContext
 
 
 __all__ = [
     "AiEnvironmentProvisioner",
+    "EnvironmentNotReadyError",
     "build_phase_output",
     "detect_params_target_os",
     "evaluate_environment_requirements",
@@ -161,7 +168,7 @@ class AiEnvironmentProvisioner:
 
         Args:
             chat: Optional LangChain chat model used for the environment proposal.
-                ``None`` in production — a SEPINF client is built lazily on the
+                ``None`` in production — a LLM server client is built lazily on the
                 first planning call via :func:`~app.services.ai.llm.make_chat_model`
                 (the ``langchain_openai`` import and the network connection are
                 deferred to that first use — Req. 7.4). The tests inject a fake.
@@ -240,9 +247,9 @@ class AiEnvironmentProvisioner:
     # -- lazy collaborator resolution (no I/O at import, Req. 7.4) ---------
 
     def _get_chat(self) -> Any:
-        """Return the chat model, building the SEPINF client lazily if needed.
+        """Return the chat model, building the LLM server client lazily if needed.
 
-        In production (``chat is None``) the SEPINF client is built only here, on
+        In production (``chat is None``) the LLM server client is built only here, on
         the first planning call, via
         :func:`~app.services.ai.llm.make_chat_model` — the ``langchain_openai``
         import and the network connection are deferred to that first use (Req.
@@ -251,7 +258,7 @@ class AiEnvironmentProvisioner:
         """
         if self._chat is None:
             # Local import: keeps the module importable without requiring
-            # LangChain and without opening a connection to the SEPINF endpoint.
+            # LangChain and without opening a connection to the LLM server endpoint.
             from app.services.ai.llm import make_chat_model
 
             self._chat = make_chat_model()
@@ -439,8 +446,13 @@ class AiEnvironmentProvisioner:
         params: EnvironmentParameters,
         *,
         on_log: Callable[[LogLine], None] = lambda _l: None,
+        context: TargetProvisioningContext | None = None,
     ) -> ProvisionedEnvironment:
         """Create/prepare the environment from ``params`` and return the output.
+
+        ``context`` is the Run-scoped input of the dynamic target steps (run id, Plan_Seed,
+        Step_Arguments, recorder). It is forwarded to the pipeline unchanged; without it the
+        pipeline fails closed at ``plan_targets`` before touching Docker.
 
         The AI agent produces the compose/topology from the
         :class:`~app.services.environment.operationalization.EnvironmentParameters`
@@ -550,7 +562,7 @@ class AiEnvironmentProvisioner:
             # unchanged pipeline computed is preserved verbatim (Req. 2.7).
             pipeline = self._get_pipeline()
             try:
-                provisioned = pipeline.provision(params, on_log=on_log)
+                provisioned = pipeline.provision(params, on_log=on_log, context=context)
             except Exception:
                 # A raise may leave containers/networks from a partial ``up``.
                 self._cleanup_partial(pipeline, params, on_log=on_log)
@@ -861,7 +873,24 @@ def resolve_image_for_params(
         for service in params.services
         if service.description and service.description.strip()
     )
-    return resolver.resolve(ImageNeed(target_os=target_os, services=services))
+    identities: list[str] = []
+    version: str | None = None
+    for service in params.services:
+        identity = getattr(service, "software_identity", None)
+        if isinstance(identity, str) and identity.strip():
+            if identity.strip() not in identities:
+                identities.append(identity.strip())
+            candidate = getattr(service, "software_version", None)
+            if version is None and isinstance(candidate, str) and candidate.strip():
+                version = candidate.strip()
+    return resolver.resolve(
+        ImageNeed(
+            target_os=target_os,
+            services=services,
+            software_identity=tuple(identities),
+            software_version=version,
+        )
+    )
 
 
 #: Ports taken by lab infrastructure, keyed by the logical lab host that owns
@@ -959,6 +988,247 @@ def evaluate_environment_requirements(
 
 
 def node(state: AgentState) -> dict:
+    """LangGraph node. Writes the Phase_Log of the attempt, also when it fails."""
+    from app.services.ai.phase_log import begin_phase_log, finish_phase_log
+
+    recorder = begin_phase_log(state, "environment")
+    sink: list[dict] = []
+    failure: BaseException | None = None
+    delta: dict | None = None
+    try:
+        delta = _run_node(state, sink, recorder)
+        return delta
+    except BaseException as exc:
+        failure = exc
+        raise
+    finally:
+        finish_phase_log(
+            recorder,
+            failed=failure is not None,
+            traces=sink,
+            output=((delta or {}).get("artifacts") or {}).get("environment"),
+            exc=failure,
+        )
+
+
+class EnvironmentNotReadyError(RuntimeError):
+    """The environment phase ended with ``ready is False``, so the Run cannot go on.
+
+    Raised by the node (after the provisioner already tore down what a failed attempt left)
+    so ``AgentRunService._fail_run`` marks the Run ``failed`` and records the failed step and
+    its message in ``agent_runs.error``/``failure``. Without it the graph would park the Run
+    on the same approval prompt, and approving again would only repeat the failure.
+    """
+
+    node = "environment"
+
+    def __init__(self, environment: ProvisionedEnvironment, trace: dict | None = None) -> None:
+        self.failed_step = environment.failed_step
+        self.failure_cause = environment.failure_cause
+        self.cause = _not_ready_message(environment)
+        self.trace = trace
+        super().__init__(self.cause)
+
+
+def _not_ready_message(environment: ProvisionedEnvironment) -> str:
+    """One readable line: the failed step, the cause code and the pipeline's message."""
+    step = environment.failed_step or "unknown_step"
+    cause = f" [{environment.failure_cause}]" if environment.failure_cause else ""
+    detail = (environment.error_message or "").strip() or "the environment is not ready"
+    return f"environment not ready at step '{step}'{cause}: {detail}"
+
+
+@dataclass(frozen=True)
+class _StepArgument:
+    """A Step_Argument as the target pipeline reads it: the step id and its command."""
+
+    id: str
+    command: str
+
+
+def _step_arguments_from_artifact(operationalization: dict | None) -> list[_StepArgument]:
+    """Redacted Step_Arguments (one per ability executor) from the operationalization artifact.
+
+    The command keeps its role tokens symbolic; the pipeline renders them after the addresses
+    are leased. The id is the ``ability_id``, with the executor name appended when an ability
+    has more than one executor, so every id is unique.
+    """
+    from app.services.ai.phase_log import redact
+
+    abilities = ((operationalization or {}).get("abilities") or {}).get("abilities") or []
+    arguments: list[_StepArgument] = []
+    for ability in abilities:
+        if not isinstance(ability, dict) or not ability.get("ability_id"):
+            continue
+        executors = [e for e in ability.get("executors") or [] if isinstance(e, dict)]
+        for executor in executors:
+            command = executor.get("command")
+            if not isinstance(command, str) or not command.strip():
+                continue
+            step_id = str(ability["ability_id"])
+            if len(executors) > 1:
+                step_id = f"{step_id}:{executor.get('name') or 'executor'}"
+            arguments.append(_StepArgument(id=step_id, command=redact(command)))
+    return arguments
+
+
+def _build_target_context(
+    state: AgentState, recorder: Any = None
+) -> TargetProvisioningContext | None:
+    """Build the Run-scoped input of ``provision``, or ``None`` when the Run id is unknown.
+
+    The run id is ``state["run_id"]`` (``agent_runs.id``), the same source the other phase
+    nodes read. The Plan_Seed is a pure function of the Run's Technique_Set and the emulability
+    verdicts already stored for the Run, so a re-entry of the phase gets the same seed. A seed
+    that cannot be built is not hidden: the exception propagates and fails the Run visibly.
+    ``None`` keeps the provisioner's fail-closed ``missing_target_context`` result.
+    """
+    run_id = state.get("run_id")
+    if not isinstance(run_id, int) or isinstance(run_id, bool):
+        return None
+
+    from app.db.session import SessionLocal
+    from app.services.environment.target_pipeline import TargetProvisioningContext
+    from app.services.environment.target_plan import RuleTargetPlanner
+
+    technique_set = list(state.get("technique_set") or [])
+    with SessionLocal() as session:
+        seed = RuleTargetPlanner().seed(session, run_id, technique_set)
+    artifacts = state.get("artifacts") or {}
+    operationalization = artifacts.get("operationalization")
+    intel = artifacts.get("intel")
+    answer = artifacts.get("package_name_answer")
+    procedure_answer = artifacts.get("preparation_procedure_answer")
+    budget, hops = state.get("routing_budget", 0), state.get("routing_hops", 0)
+    budget_left = (
+        isinstance(budget, int)
+        and isinstance(hops, int)
+        and not isinstance(budget, bool)
+        and not isinstance(hops, bool)
+        and hops < budget
+    )
+    history = [e for e in state.get("history") or [] if isinstance(e, dict)]
+    refused = any(
+        e.get("node") == "router"
+        and e.get("event") == "routing_refused"
+        and e.get("asked_by") == "environment"
+        for e in history
+    )
+    asked = frozenset(
+        str(e.get("reason"))
+        for e in history
+        if e.get("node") == "router"
+        and e.get("event") == "routing_hop"
+        and e.get("asked_by") == "environment"
+    )
+    return TargetProvisioningContext(
+        run_id=run_id,
+        plan_seed=seed,
+        step_arguments=_step_arguments_from_artifact(operationalization),
+        recorder=recorder,
+        intel=intel if isinstance(intel, dict) else None,
+        package_name_answer=answer if isinstance(answer, dict) else None,
+        may_ask_package_name=budget_left and not refused,
+        asked_package_names=asked,
+        preparation_procedure_answer=(
+            procedure_answer if isinstance(procedure_answer, dict) else None
+        ),
+        may_ask_preparation_procedure=budget_left and not refused,
+    )
+
+
+def _unidentified_services(params: EnvironmentParameters) -> list[str]:
+    """Descriptions of the required services that carry no software identity."""
+    return [
+        service.description.strip()
+        for service in params.services
+        if service.description
+        and service.description.strip()
+        and not (service.software_identity and service.software_identity.strip())
+    ]
+
+
+def _asked_intel_before(state: AgentState, ask: str) -> bool:
+    """True when the router already handled this need or refused any need of this phase.
+
+    A hop with the same ``ask`` means intel answered and the gap is still open, so asking
+    again would only repeat the answer. Any refusal of an environment need also stops
+    further asks, so a refused need is never re-declared.
+    """
+    for entry in state.get("history") or []:
+        if not isinstance(entry, dict) or entry.get("node") != "router":
+            continue
+        if entry.get("asked_by") != "environment":
+            continue
+        if entry.get("event") == "routing_refused":
+            return True
+        if entry.get("event") == "routing_hop" and entry.get("reason") == ask:
+            return True
+    return False
+
+
+def _intel_information_need(state: AgentState, params: EnvironmentParameters) -> dict | None:
+    """The intel ``information_need`` to declare, or ``None`` to provision as usual.
+
+    Declared only when a service has no software identity, the run has routing budget
+    left, and the same ask was neither answered nor refused before (loop guard).
+    """
+    budget, hops = state.get("routing_budget", 0), state.get("routing_hops", 0)
+    if (
+        isinstance(budget, bool)
+        or not isinstance(budget, int)
+        or isinstance(hops, bool)
+        or not isinstance(hops, int)
+        or hops >= budget
+    ):
+        return None
+    unresolved = _unidentified_services(params)
+    if not unresolved:
+        return None
+    ask = (
+        "Identify the real software and version behind these required services so an "
+        "image can be resolved: " + "; ".join(unresolved)
+    )
+    if _asked_intel_before(state, ask):
+        return None
+    return {
+        "from_phase": AgentPhase.INTEL.value,
+        "asked_by": "environment",
+        "resume_to": "environment",
+        "ask": ask,
+    }
+
+
+def _apply_refreshed_intel(
+    state: AgentState, params: EnvironmentParameters
+) -> EnvironmentParameters:
+    """After an intel callout, fill service identities from the merged intel artifact.
+
+    Only runs when this phase asked intel earlier in the run, so the default path is
+    untouched. Services that already have an identity keep it.
+    """
+    asked = any(
+        isinstance(entry, dict)
+        and entry.get("node") == "router"
+        and entry.get("asked_by") == "environment"
+        and entry.get("event") == "routing_hop"
+        for entry in state.get("history") or []
+    )
+    intel = (state.get("artifacts") or {}).get("intel")
+    if not asked or not intel:
+        return params
+    from app.services.environment.operationalizer import _apply_intel
+
+    originals = list(params.services)
+    refreshed = _apply_intel(originals, "", intel)
+    services = [
+        old if (old.software_identity and old.software_identity.strip()) else new
+        for old, new in zip(originals, refreshed, strict=True)
+    ]
+    return params.model_copy(update={"services": services})
+
+
+def _run_node(state: AgentState, sink: list[dict], recorder: Any = None) -> dict:
     """LangGraph node wrapping :class:`AiEnvironmentProvisioner` (Req. 2.4, 11.5).
 
     Builds the provisioner **lazily** (so importing this module and wiring the
@@ -992,20 +1262,65 @@ def node(state: AgentState) -> dict:
     """
     params = _read_environment_parameters(state)
 
+    need = _intel_information_need(state, params)
+    if need is not None:
+        # Ask the intel phase instead of failing; the graph's hop wrapper and router
+        # send the run to intel and resume this phase afterwards.
+        return {
+            "information_need": need,
+            "history": [
+                {
+                    "node": "environment",
+                    "phase": AgentPhase.ENVIRONMENT.value,
+                    "event": "information_need",
+                    "from_phase": need["from_phase"],
+                }
+            ],
+        }
+    params = _apply_refreshed_intel(state, params)
+
     # Local trace sink injected into the provisioner: it appends its AgentTrace at
     # the provisioning call site; we stamp the current iteration and return it
     # under the append-only ``traces`` channel (design §A). The
     # ``Annotated[list[dict], add]`` reducer merges it with the
     # Attack flow/operationalization traces. The sink is passed through the constructor
     # (not ``provision``) so the seam signature is unchanged.
-    sink: list[dict] = []
     provisioner = AiEnvironmentProvisioner(trace_sink=sink)
-    environment = provisioner.provision(params)
+    context = _build_target_context(state, recorder)
+    environment = provisioner.provision(params, context=context)
 
     iteration = state.get("iteration", 0)
     for trace in sink:
         if trace.get("iteration") is None:
             trace["iteration"] = iteration
+
+    if (
+        not environment.ready
+        and environment.failure_cause
+        in (PACKAGE_NAME_NEEDED_CAUSE, PREPARATION_PROCEDURE_NEEDED_CAUSE)
+        and context is not None
+        and context.information_needs
+    ):
+        # The on-demand install has no stored package name: ask intel and resume here.
+        need = context.information_needs[0]
+        return {
+            "information_need": need,
+            "traces": sink,
+            "history": [
+                {
+                    "node": "environment",
+                    "phase": AgentPhase.ENVIRONMENT.value,
+                    "event": "information_need",
+                    "from_phase": need["from_phase"],
+                    "kind": need.get("kind"),
+                }
+            ],
+        }
+
+    if not environment.ready:
+        # A not-ready environment cannot reach ``execute``. Fail the Run with the failed step
+        # instead of parking it on an approval prompt that cannot succeed.
+        raise EnvironmentNotReadyError(environment, sink[-1] if sink else None)
 
     prior_artifacts = dict(state.get("artifacts") or {})
     # ``mode="json"`` serializes the enums (origin/platform) to their plain string

@@ -86,7 +86,7 @@ def _utcnow() -> dt.datetime:
 
 
 # Design default for the pgvector embedding width (``AI_EMBEDDING_DIM``); mirrors
-# the default declared by ``app.services.ai.config.SepinfSettings``. The product
+# the default declared by ``app.services.ai.config.LlmServerSettings``. The product
 # embedder is Ollama's ``nomic-embed-text``, which produces 768-dim vectors.
 _DEFAULT_EMBEDDING_DIM = 768
 
@@ -96,7 +96,7 @@ def _embedding_dim() -> int:
 
     The ``experience_memory.embedding`` column is a fixed-width
     ``VECTOR(EMBEDDING_DIM)``; the width comes from the ``AI_EMBEDDING_DIM``
-    setting, exactly as :class:`app.services.ai.config.SepinfSettings` reads it
+    setting, exactly as :class:`app.services.ai.config.LlmServerSettings` reads it
     (process environment first, then the repository-root ``.env``, else the
     design default of 768).
 
@@ -121,7 +121,7 @@ def _embedding_dim() -> int:
 def _read_root_env_value(key: str) -> str | None:
     """Read ``key`` from the repository-root ``.env`` without extra dependencies.
 
-    Mirrors how :class:`app.services.ai.config.SepinfSettings` locates the root
+    Mirrors how :class:`app.services.ai.config.LlmServerSettings` locates the root
     ``.env`` (relative to the source tree, not the CWD). Returns ``None`` when
     the file or the key is absent. Only simple ``KEY=value`` lines are parsed;
     comments and blank lines are ignored.
@@ -606,8 +606,36 @@ class AgentRun(Base):
     negotiation_rounds_used: Mapped[int] = mapped_column(
         Integer, default=0, server_default="0", nullable=False
     )
+    # Why the run ended (``{code, ...}``) and the reproducibility manifest
+    # (additive, nullable) (Req. 1.7, 2.1).
+    termination_cause: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    manifest: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[dt.datetime] = mapped_column(DateTime, default=_utcnow, nullable=False)
     updated_at: Mapped[dt.datetime] = mapped_column(DateTime, default=_utcnow, nullable=False)
+
+
+class PhaseLog(Base):
+    """Log of one attempt of one phase of a run (Req. 11.1).
+
+    Unlike ``agent_phase_traces`` (1:1 with a phase output), a phase attempt
+    that fails still has a row. ``status`` is ``ok`` or ``failed``.
+    """
+
+    __tablename__ = "phase_logs"
+
+    __table_args__ = (UniqueConstraint("run_id", "phase", "attempt", name="uq_phase_logs_run_phase_attempt"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    run_id: Mapped[int] = mapped_column(Integer, ForeignKey("agent_runs.id"), nullable=False)
+    phase: Mapped[str] = mapped_column(String, nullable=False)
+    attempt: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String, nullable=False)
+    started_at: Mapped[dt.datetime] = mapped_column(DateTime, nullable=False)
+    ended_at: Mapped[dt.datetime | None] = mapped_column(DateTime, nullable=True)
+    input_ref: Mapped[Any] = mapped_column(JSON, nullable=False, default=dict)
+    entries: Mapped[Any] = mapped_column(JSON, nullable=False, default=list)
+    output: Mapped[Any | None] = mapped_column(JSON, nullable=True)
+    errors: Mapped[Any] = mapped_column(JSON, nullable=False, default=list)
 
 
 class AgentIteration(Base):
@@ -874,6 +902,11 @@ class StixPackage(Base):
     # Naive-UTC download timestamp (project convention); refreshed on every
     # re-persistence of the same version.
     downloaded_at: Mapped[dt.datetime] = mapped_column(DateTime, default=_utcnow, nullable=False)
+    # Original bundle provenance (additive, nullable): download URL, SHA-256 of
+    # the bundle file and the path where it is stored (Req. 3.1).
+    source_url: Mapped[str | None] = mapped_column(String, nullable=True)
+    sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    bundle_path: Mapped[str | None] = mapped_column(String, nullable=True)
 
 
 class StixTypeCount(Base):
@@ -969,6 +1002,43 @@ class StixCampaignTechnique(Base):
     tactic: Mapped[str | None] = mapped_column(String, nullable=True)
     # Free text persisted for future embeddings.
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # ``x_mitre_platforms`` of the attack-pattern, a list of strings. NULL when
+    # not recorded (rows ingested before this column existed).
+    platforms: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
+
+
+class StixTechnique(Base):
+    """One ATT&CK technique of a STIX package (full catalog of the version).
+
+    Every ``attack-pattern`` of the bundle, not only those used by campaigns.
+    Unique per (``package_id``, ``technique_id``). Revoked and deprecated
+    techniques are kept and flagged.
+    """
+
+    __tablename__ = "stix_techniques"
+
+    __table_args__ = (
+        UniqueConstraint(
+            "package_id",
+            "technique_id",
+            name="uq_stix_techniques_package_technique",
+        ),
+        Index("ix_stix_techniques_package_id", "package_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    package_id: Mapped[int] = mapped_column(Integer, ForeignKey("stix_packages.id"), nullable=False)
+    # ATT&CK technique id, e.g. "T1059" or "T1059.001".
+    technique_id: Mapped[str] = mapped_column(String, nullable=False)
+    name: Mapped[str] = mapped_column(String, nullable=False)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Kill-chain phase names (tactic shortnames).
+    tactics: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    # Lowercase ``x_mitre_platforms``; NULL when not recorded.
+    platforms: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
+    is_subtechnique: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    revoked: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    deprecated: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
 
 
 class StixActor(Base):
@@ -1016,6 +1086,147 @@ class StixActorCampaign(Base):
     )
 
 
+class StixCampaignSoftware(Base):
+    """Malware / tool / software object a campaign ``uses`` (intel design).
+
+    ``stix_type`` is ``malware`` | ``tool`` | ``software``. Deleted with its
+    campaign (cascade). Unique per (``campaign_id``, ``stix_id``).
+    """
+
+    __tablename__ = "stix_campaign_software"
+
+    __table_args__ = (
+        UniqueConstraint(
+            "campaign_id",
+            "stix_id",
+            name="uq_stix_campaign_software_campaign_stix_id",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    campaign_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("stix_campaigns.id", ondelete="CASCADE"), nullable=False
+    )
+    # STIX id of the software object.
+    stix_id: Mapped[str] = mapped_column(String, nullable=False)
+    # ``malware`` | ``tool`` | ``software``.
+    stix_type: Mapped[str] = mapped_column(String, nullable=False)
+    name: Mapped[str] = mapped_column(String, nullable=False)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class StixVulnerability(Base):
+    """One ``vulnerability`` SDO of a STIX package.
+
+    ``cve_ids`` is the JSON list of CVE ids found in ``external_references``.
+    Deleted with its package (cascade). Unique per (``package_id``, ``stix_id``).
+    """
+
+    __tablename__ = "stix_vulnerability"
+
+    __table_args__ = (
+        UniqueConstraint(
+            "package_id",
+            "stix_id",
+            name="uq_stix_vulnerability_package_stix_id",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    package_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("stix_packages.id", ondelete="CASCADE"), nullable=False
+    )
+    stix_id: Mapped[str] = mapped_column(String, nullable=False)
+    name: Mapped[str] = mapped_column(String, nullable=False)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # List of CVE id strings.
+    cve_ids: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+
+
+class StixCampaignVulnerability(Base):
+    """Campaign -> vulnerability link. Unique per (campaign, vulnerability)."""
+
+    __tablename__ = "stix_campaign_vulnerability"
+
+    __table_args__ = (
+        UniqueConstraint(
+            "campaign_id",
+            "vulnerability_id",
+            name="uq_stix_campaign_vulnerability_campaign_vulnerability",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    campaign_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("stix_campaigns.id", ondelete="CASCADE"), nullable=False
+    )
+    vulnerability_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("stix_vulnerability.id", ondelete="CASCADE"), nullable=False
+    )
+
+
+class PackageNameMapping(Base):
+    """Cached per-distribution package name for a software identity.
+
+    ``software_identity`` is stored normalized (lower-case, stripped); callers
+    must normalize before reading or writing. ``distribution`` is e.g.
+    ``debian`` / ``alpine`` / ``rhel``. ``version`` is set only when the package
+    name is version-specific. Unique per (software_identity, distribution,
+    version).
+    """
+
+    __tablename__ = "package_name_mapping"
+
+    __table_args__ = (
+        UniqueConstraint(
+            "software_identity",
+            "distribution",
+            "version",
+            name="uq_package_name_mapping_identity_distribution_version",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    software_identity: Mapped[str] = mapped_column(String, nullable=False)
+    distribution: Mapped[str] = mapped_column(String, nullable=False)
+    package_name: Mapped[str] = mapped_column(String, nullable=False)
+    version: Mapped[str | None] = mapped_column(String, nullable=True)
+    # Provenance: ``internal``, a research URL, etc.
+    source: Mapped[str | None] = mapped_column(String, nullable=True)
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime, default=_utcnow, nullable=False)
+
+
+class PreparationProcedureMapping(Base):
+    """Cached per-distribution preparation procedure for a software identity.
+
+    ``software_identity`` is stored normalized (lower-case, stripped); callers
+    must normalize before reading or writing. ``procedure`` is a serialized
+    ``PreparationProcedure``. ``version`` is set only when the procedure is
+    version-specific. Unique per (software_identity, distribution, version).
+    """
+
+    __tablename__ = "preparation_procedure_mapping"
+
+    __table_args__ = (
+        UniqueConstraint(
+            "software_identity",
+            "distribution",
+            "version",
+            name="uq_preparation_procedure_mapping_identity_distribution_version",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    software_identity: Mapped[str] = mapped_column(String, nullable=False)
+    distribution: Mapped[str] = mapped_column(String, nullable=False)
+    version: Mapped[str | None] = mapped_column(String, nullable=True)
+    # ``PreparationProcedure`` serialized.
+    procedure: Mapped[Any] = mapped_column(JSON, nullable=False)
+    # Provenance: ``internal``, research URL(s), etc.
+    source: Mapped[str | None] = mapped_column(String, nullable=True)
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime, default=_utcnow, nullable=False)
+
+
 # ---------------------------------------------------------------------------
 # Command_Base / provisioning tables (task 9.1)
 #
@@ -1047,9 +1258,12 @@ class TechniqueCommand(Base):
     FK to ``campaigns``: the row is keyed by the ATT&CK ``technique_id`` (e.g.
     ``T1059``), not by a campaign, so the mapping is shared across campaigns.
 
-    ``source`` records the provenance (``atomic_red_team`` | ``threat_intel``)
-    as a portable ``String`` rather than an enum — the ingestion services own
-    the value set and the design specifies a plain ``String`` column.
+    ``source`` records the provenance (``atomic_red_team`` | ``threat_intel`` |
+    ``agent_generated``) as a portable ``String`` rather than an enum — the
+    ingestion services own the value set and the design specifies a plain
+    ``String`` column. For ``agent_generated`` rows, ``created_by_run_id`` names
+    the run that produced the command and ``model`` the LLM model used; both
+    are NULL for the other sources.
 
     ``command_hash`` is a deterministic hash of the normalized ``command``; it
     is the stable component of the idempotency key so re-ingesting the same
@@ -1079,7 +1293,7 @@ class TechniqueCommand(Base):
     executor: Mapped[str] = mapped_column(String, nullable=False)
     # Target platform, e.g. "linux" / "windows".
     platform: Mapped[str] = mapped_column(String, nullable=False)
-    # Provenance: "atomic_red_team" | "threat_intel".
+    # Provenance: "atomic_red_team" | "threat_intel" | "agent_generated".
     source: Mapped[str] = mapped_column(String, nullable=False)
     # Deterministic hash of the normalized command (idempotency key component).
     command_hash: Mapped[str] = mapped_column(String, nullable=False)
@@ -1092,6 +1306,13 @@ class TechniqueCommand(Base):
     input_arguments: Mapped[dict[str, Any] | None] = mapped_column(
         JSONB().with_variant(JSON(), "sqlite"), nullable=True
     )
+    # Run that generated the command (``source="agent_generated"``); NULL for
+    # other sources and when the run is deleted.
+    created_by_run_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("agent_runs.id", ondelete="SET NULL"), nullable=True
+    )
+    # LLM model that generated the command; NULL for non-generated sources.
+    model: Mapped[str | None] = mapped_column(String, nullable=True)
 
 
 # ---------------------------------------------------------------------------
@@ -1134,6 +1355,13 @@ class ImageCatalog(Base):
     The composite UNIQUE ``(image, target_os)`` is the idempotency key: a given
     image is cataloged at most once per target OS, so re-seeding the catalog
     reuses the existing row rather than duplicating it.
+
+    ``ports`` holds the exposed ports of the image as a JSON list of integers.
+    ``NULL`` means unknown (never determined) and ``[]`` means known none (the
+    image exposes no ports). ``ports_source`` records the provenance
+    (``curated`` | ``inspection`` | ``registry``) and ``ports_checked_at`` the
+    last write of ``ports``. ``enrichment_state`` (``pending`` | ``done`` |
+    ``unavailable``) tracks the port enrichment progress of the row.
     """
 
     __tablename__ = "image_catalog"
@@ -1145,6 +1373,10 @@ class ImageCatalog(Base):
             "target_os",
             name="uq_image_catalog_image_target_os",
         ),
+        CheckConstraint(
+            "enrichment_state IN ('pending', 'done', 'unavailable')",
+            name="ck_image_catalog_enrichment_state",
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -1152,11 +1384,27 @@ class ImageCatalog(Base):
     image: Mapped[str] = mapped_column(String, nullable=False)
     # Target OS the image is cataloged for: "linux" | "windows".
     target_os: Mapped[str] = mapped_column(String, nullable=False)
-    # Optional services/ports the image covers; portable JSON, nullable.
-    services: Mapped[Any | None] = mapped_column(JSON, nullable=True)
+    # Port-derived protocol categories the image covers; portable JSON, nullable.
+    port_services: Mapped[Any | None] = mapped_column(JSON, nullable=True)
+    # Real software the image runs: list of {name, version|null}; nullable.
+    software_identity: Mapped[Any | None] = mapped_column(JSON, nullable=True)
     # Optional free-form notes about the image; nullable.
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[dt.datetime] = mapped_column(DateTime, default=_utcnow, nullable=False)
+    # Exposed ports as a JSON list of integers: NULL = unknown, [] = known none.
+    # ``none_as_null`` stores Python ``None`` as SQL NULL, not as JSON ``null``.
+    ports: Mapped[Any | None] = mapped_column(JSON(none_as_null=True), nullable=True)
+    # Provenance of ``ports``: "curated" | "inspection" | "registry".
+    ports_source: Mapped[str | None] = mapped_column(String, nullable=True)
+    # Last time ``ports`` was written.
+    ports_checked_at: Mapped[dt.datetime | None] = mapped_column(DateTime, nullable=True)
+    # Enrichment progress: "pending" | "done" | "unavailable".
+    enrichment_state: Mapped[str] = mapped_column(
+        String,
+        nullable=False,
+        default="pending",
+        server_default="pending",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1254,14 +1502,14 @@ class ProvisioningMap(Base):
 
 
 class TechniqueEmulability(Base):
-    """Per-technique container-emulability classification (Req. 6.1).
+    """Per-package container-emulability verdict of one technique (Req. 6.1).
 
-    One row per ATT&CK technique. ``technique_id`` is the logical primary key
-    (e.g. ``"T1059"``); the classification is shared across campaigns, so there
-    is no FK to ``campaigns``. ``emulability`` is one of ``container`` |
-    ``dispensable`` | ``not_container`` (:class:`TechniqueEmulabilityKind`),
-    persisted as VARCHAR + CHECK via ``_portable_enum`` so the generated CHECK
-    bounds the value set.
+    The verdict depends on the platforms the technique has in that STIX
+    version, so it is cached per package: one row per (``package_id``,
+    ``technique_id``), e.g. ``"T1059"``. ``emulability`` is one of
+    ``container`` | ``dispensable`` | ``not_container``
+    (:class:`TechniqueEmulabilityKind`), persisted as VARCHAR + CHECK via
+    ``_portable_enum`` so the generated CHECK bounds the value set.
 
     The Container_Emulability_Service derives a campaign's emulability from these
     rows: a campaign is container-emulable iff every one of its techniques is
@@ -1270,13 +1518,27 @@ class TechniqueEmulability(Base):
 
     __tablename__ = "technique_emulability"
 
-    # ATT&CK technique id as the logical PK, e.g. "T1059".
-    technique_id: Mapped[str] = mapped_column(String, primary_key=True)
+    __table_args__ = (
+        UniqueConstraint(
+            "package_id",
+            "technique_id",
+            name="uq_technique_emulability_package_technique",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    package_id: Mapped[int] = mapped_column(Integer, ForeignKey("stix_packages.id"), nullable=False)
+    # ATT&CK technique id, e.g. "T1059".
+    technique_id: Mapped[str] = mapped_column(String, nullable=False)
     # Container-emulability class: "container" | "dispensable" | "not_container".
     emulability: Mapped[TechniqueEmulabilityKind] = mapped_column(
         _portable_enum(TechniqueEmulabilityKind, "technique_emulability_kind"),
         nullable=False,
     )
+    # Why the technique got this class (short code); NULL when not recorded.
+    reason_code: Mapped[str | None] = mapped_column(String, nullable=True)
+    # When the classification was made (naive UTC); NULL when not recorded.
+    classified_at: Mapped[dt.datetime | None] = mapped_column(DateTime, nullable=True)
 
 
 class ContainerEmulability(Base):
@@ -1392,3 +1654,154 @@ class IngestSourceState(Base):
     started_at: Mapped[dt.datetime | None] = mapped_column(DateTime, nullable=True)
     finished_at: Mapped[dt.datetime | None] = mapped_column(DateTime, nullable=True)
     heartbeat_at: Mapped[dt.datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class RunTarget(Base):
+    """One dynamic target of a Run (intent written before the container exists).
+
+    ``status`` moves forward only (``planned`` -> ``image_resolved`` ->
+    ``prepared`` -> ``created`` -> ``attached`` -> ``isolated_verified``),
+    except to ``failed`` or ``removed``. ``spec`` is the Target_Spec,
+    ``preparation`` the audit of the image preparation and ``step_ids`` the
+    steps whose commands run against this role.
+    """
+
+    __tablename__ = "run_targets"
+
+    __table_args__ = (UniqueConstraint("run_id", "role_key", name="uq_run_targets_run_role"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    run_id: Mapped[int] = mapped_column(Integer, ForeignKey("agent_runs.id"), nullable=False)
+    campaign_id: Mapped[str] = mapped_column(String, ForeignKey("campaigns.id"), nullable=False)
+    role_key: Mapped[str] = mapped_column(String, nullable=False)
+    container_name: Mapped[str] = mapped_column(String, nullable=False)
+    container_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    status: Mapped[str] = mapped_column(String, nullable=False)
+    spec: Mapped[Any] = mapped_column(JSON, nullable=False, default=dict)
+    image_ref: Mapped[str | None] = mapped_column(String, nullable=True)
+    image_digest: Mapped[str | None] = mapped_column(String, nullable=True)
+    image_source: Mapped[str | None] = mapped_column(String, nullable=True)
+    prepared_image_ref: Mapped[str | None] = mapped_column(String, nullable=True)
+    build_hash: Mapped[str | None] = mapped_column(String, nullable=True)
+    preparation: Mapped[Any | None] = mapped_column(JSON, nullable=True)
+    step_ids: Mapped[Any] = mapped_column(JSON, nullable=False, default=list)
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime, default=_utcnow, nullable=False)
+    removed_at: Mapped[dt.datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class TargetNetworkLease(Base):
+    """Subnet leased to one planned target-side network of a Run.
+
+    ``state`` is ``active``, ``released`` or ``quarantined``. The ``active``
+    rows of a Run are its expected networks for the safety gate.
+    ``plan_source`` (``agent`` or ``rules``), ``hint_cidr`` and ``hint_honored``
+    audit the planning decision independently of the best-effort Phase_Log.
+    Uniqueness is partial: one live lease per subnet and one active lease per
+    ``(run_id, network_key)``.
+    """
+
+    __tablename__ = "target_network_leases"
+
+    __table_args__ = (
+        Index(
+            "uq_target_network_leases_live_subnet",
+            "subnet",
+            unique=True,
+            sqlite_where=sa_text("state IN ('active', 'quarantined')"),
+            postgresql_where=sa_text("state IN ('active', 'quarantined')"),
+        ),
+        Index(
+            "uq_target_network_leases_active_run_key",
+            "run_id",
+            "network_key",
+            unique=True,
+            sqlite_where=sa_text("state = 'active'"),
+            postgresql_where=sa_text("state = 'active'"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    run_id: Mapped[int] = mapped_column(Integer, ForeignKey("agent_runs.id"), nullable=False)
+    campaign_id: Mapped[str] = mapped_column(String, ForeignKey("campaigns.id"), nullable=False)
+    network_key: Mapped[str] = mapped_column(String, nullable=False)
+    network_name: Mapped[str] = mapped_column(String, nullable=False)
+    network_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    subnet: Mapped[str] = mapped_column(String, nullable=False)
+    gateway: Mapped[str] = mapped_column(String, nullable=False)
+    attacker_reachable: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    depth: Mapped[int] = mapped_column(Integer, nullable=False)
+    rationale: Mapped[str] = mapped_column(String, nullable=False)
+    plan_source: Mapped[str] = mapped_column(String, nullable=False)
+    hint_cidr: Mapped[str | None] = mapped_column(String, nullable=True)
+    hint_honored: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    state: Mapped[str] = mapped_column(String, nullable=False)
+    leased_at: Mapped[dt.datetime] = mapped_column(DateTime, default=_utcnow, nullable=False)
+    released_at: Mapped[dt.datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class TargetIpLease(Base):
+    """Address leased to one target role on one planned network of a Run.
+
+    Uniqueness is partial: one live lease per ``(subnet, ip)`` and one active
+    lease per ``(run_id, role_key, network_key)``.
+    """
+
+    __tablename__ = "target_ip_leases"
+
+    __table_args__ = (
+        Index(
+            "uq_target_ip_leases_live_subnet_ip",
+            "subnet",
+            "ip",
+            unique=True,
+            sqlite_where=sa_text("state IN ('active', 'quarantined')"),
+            postgresql_where=sa_text("state IN ('active', 'quarantined')"),
+        ),
+        Index(
+            "uq_target_ip_leases_active_run_role_network",
+            "run_id",
+            "role_key",
+            "network_key",
+            unique=True,
+            sqlite_where=sa_text("state = 'active'"),
+            postgresql_where=sa_text("state = 'active'"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    run_id: Mapped[int] = mapped_column(Integer, ForeignKey("agent_runs.id"), nullable=False)
+    role_key: Mapped[str] = mapped_column(String, nullable=False)
+    network_key: Mapped[str] = mapped_column(String, nullable=False)
+    network_lease_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("target_network_leases.id"), nullable=False
+    )
+    subnet: Mapped[str] = mapped_column(String, nullable=False)
+    ip: Mapped[str] = mapped_column(String, nullable=False)
+    state: Mapped[str] = mapped_column(String, nullable=False)
+    leased_at: Mapped[dt.datetime] = mapped_column(DateTime, default=_utcnow, nullable=False)
+    released_at: Mapped[dt.datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class ImageFacts(Base):
+    """Cached introspection facts of one image digest."""
+
+    __tablename__ = "image_facts"
+
+    digest: Mapped[str] = mapped_column(String, primary_key=True)
+    facts: Mapped[Any] = mapped_column(JSON, nullable=False, default=dict)
+    introspection_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    introspected_at: Mapped[dt.datetime] = mapped_column(DateTime, default=_utcnow, nullable=False)
+
+
+class ImageUsage(Base):
+    """Usage bookkeeping of one tracked image, used by the prune policy."""
+
+    __tablename__ = "image_usage"
+
+    image_id: Mapped[str] = mapped_column(String, primary_key=True)
+    image_ref: Mapped[str] = mapped_column(String, nullable=False)
+    kind: Mapped[str] = mapped_column(String, nullable=False)
+    first_used_at: Mapped[dt.datetime] = mapped_column(DateTime, default=_utcnow, nullable=False)
+    last_used_at: Mapped[dt.datetime] = mapped_column(DateTime, default=_utcnow, nullable=False)
+    use_count: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    last_run_id: Mapped[int | None] = mapped_column(Integer, nullable=True)

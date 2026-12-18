@@ -43,6 +43,11 @@ from sqlalchemy.orm import Session
 
 from app.db.session import get_db
 from app.models.enums import IngestSource
+from app.services.stix.emulability_intelligence import (
+    EmulabilityIntelligenceReader,
+    StixPackageEmulability,
+    StixVersionEmulabilityRow,
+)
 from app.services.stix.stix_package_read_service import (
     CampaignNotFoundError,
     StixCampaignOverview,
@@ -283,6 +288,48 @@ def get_package_analytics(
     return _read_persisted(
         db, version, lambda: StixPackageReadService(db).package_analytics(version)
     )
+
+
+@router.get(
+    "/stix/bases/{version}/emulability",
+    response_model=StixPackageEmulability,
+    summary="Container emulability intelligence of a version (stored verdicts)",
+)
+def get_package_emulability(
+    version: str = Path(..., description="ATT&CK Enterprise base version (e.g. 20.1)"),
+    db: Session = Depends(get_db),
+) -> StixPackageEmulability:
+    """Counts by kind, reason, platform and target category, plus blocking techniques.
+
+    Read-only from the user's point of view. Internally, the first call for a version
+    classifies its active techniques and persists the verdicts in
+    ``technique_emulability`` (lazy cache, committed in a short transaction,
+    idempotent); later calls only read the stored verdicts. Main scope:
+    ``all_techniques`` (not revoked, not deprecated); ``campaign_used`` holds the
+    subset used by at least one campaign. ``platform_data_available=false`` when no
+    technique has platforms. A non-persisted version maps to ``bundle_unavailable`` 422.
+    """
+    return _read_persisted(
+        db, version, lambda: EmulabilityIntelligenceReader(db).package_emulability(version)
+    )
+
+
+@router.get(
+    "/stix/emulability/versions",
+    response_model=list[StixVersionEmulabilityRow],
+    summary="Emulability comparison, one row per persisted version (newest first)",
+)
+def list_versions_emulability(
+    db: Session = Depends(get_db),
+) -> list[StixVersionEmulabilityRow]:
+    """One row per persisted version with the headline emulability counts.
+
+    Figures cover all active techniques plus the ``campaign_used`` subset. Verdicts
+    are classified and persisted lazily per version (same lazy cache as the
+    per-version endpoint). Versions without platform data report
+    ``platform_data_available=false`` and zero counts.
+    """
+    return EmulabilityIntelligenceReader(db).versions_emulability()
 
 
 @router.post(

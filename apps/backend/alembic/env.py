@@ -3,7 +3,7 @@
 Key decisions for task 1.3:
 
 * The database URL is resolved from the application ``Settings`` (env var
-  ``PIPELINE_UI_DATABASE_URL``). The project standardizes on **PostgreSQL**
+  ``STICKS_DATABASE_URL``). The project standardizes on **PostgreSQL**
   (the default points at the containerized Postgres on ``localhost:5432``). The
   SQLite handling below is retained only so unit tests can run against an
   ephemeral SQLite file; it is a no-op under PostgreSQL.

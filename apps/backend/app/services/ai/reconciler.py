@@ -26,6 +26,7 @@ from sqlalchemy.orm import Session
 
 from app.models.domain import AgentRun, Operation
 from app.models.enums import AgentRunStatus, OperationState
+from app.services.ai.termination import CAUSE_GLOSSARY, TerminationCause, TerminationCode
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +55,11 @@ def reconcile_orphans(session_factory: Callable[[], Session]) -> ReconcileResult
                 "cause_code": None,
             }
             run.error = INTERRUPTED_BY_RESTART
+            run.termination_cause = TerminationCause(
+                code=TerminationCode.INTERRUPTED_BY_RESTART,
+                message=CAUSE_GLOSSARY[TerminationCode.INTERRUPTED_BY_RESTART],
+                phase=run.current_phase,
+            ).model_dump(mode="json")
             run.status = AgentRunStatus.FAILED
             run.updated_at = now
 

@@ -1,0 +1,18 @@
+# Build context for images built from the repository root (frontend Dockerfile).
+# Keep heavy and machine-specific directories out of the context.
+.git
+.kiro
+.hypothesis
+.ruff_cache
+**/node_modules
+**/dist
+**/.venv
+**/__pycache__
+**/.pytest_cache
+**/.hypothesis
+**/.env
+**/.env.*
+!**/.env.example
+ops/
+logs/
+*.log

@@ -2,6 +2,7 @@ import { CheckCircle2, XCircle } from "lucide-react"
 import { useTranslation } from "react-i18next"
 
 import { PlannedCoverageBadge } from "@/components/PlannedCoverageBadge"
+import { TopologyPanel } from "@/components/TopologyPanel"
 
 /**
  * Content of the environment approval pause. The approve button is NOT rendered
@@ -15,7 +16,10 @@ export function EnvironmentApprovalStep({
   isolationVerified,
   commands,
   plannedCoverage,
+  campaign,
 }: {
+  /** Campaign key; when given, the lab topology of its latest Run is shown. */
+  campaign?: string
   isolationVerified?: boolean | null
   commands: string[]
   plannedCoverage?: number | null
@@ -37,6 +41,7 @@ export function EnvironmentApprovalStep({
           {t("guided.environment.isolation")}
         </p>
       ) : null}
+      {campaign ? <TopologyPanel campaign={campaign} /> : null}
       {commands.length > 0 ? (
         <div data-section="environment-commands">
           <p className="text-xs text-muted-foreground">{t("guided.environment.commands")}</p>

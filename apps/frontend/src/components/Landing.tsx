@@ -1,17 +1,17 @@
-import { useEffect, useState } from "react"
+import { useEffect, useState, type ReactNode } from "react"
 import { useTranslation } from "react-i18next"
+import { BarChart3, Rocket } from "lucide-react"
 
-import { Button } from "@/components/ui/button"
 import { useTheme } from "@/components/theme-provider"
 import { cn } from "@/lib/utils"
 
 /**
  * STICKS Landing screen — entry point of the guided flow (Req. 1.1–1.5).
  *
- * Shows the STICKS brand and a clear invitation to start the adversary-campaign
- * emulation journey. The single action control (CTA) fires `onStart`, which
- * `App.tsx` wires to the flow state-machine's `START` event (task 17.2) — the
- * Landing itself does not know the reducer.
+ * Shows the STICKS brand and two option cards: "Start campaign" fires `onStart`
+ * and "Data analysis" fires `onAnalyze`, which `App.tsx` wires to the flow
+ * state-machine's `START` and `ANALYZE` events — the Landing itself does not
+ * know the reducer.
  *
  * The entrance animations are capped at {@link LANDING_TRANSITION_MS}
  * (≤ 600 ms, Req. 1.4) and are fully disabled when the user has the system's
@@ -58,9 +58,11 @@ export function usePrefersReducedMotion(): boolean {
 export interface LandingProps {
   /** Fires the flow start (`App.tsx` wires it to the `START` event). */
   onStart: () => void
+  /** Opens the data analysis area (`App.tsx` wires it to the `ANALYZE` event). */
+  onAnalyze: () => void
 }
 
-export function Landing({ onStart }: LandingProps) {
+export function Landing({ onStart, onAnalyze }: LandingProps) {
   const { t } = useTranslation("stix")
   const prefersReducedMotion = usePrefersReducedMotion()
 
@@ -90,20 +92,75 @@ export function Landing({ onStart }: LandingProps) {
           {t("landing.subtitle")}
         </p>
 
-        <Button
-          type="button"
-          size="lg"
-          onClick={onStart}
+        {/* Two entry points: the campaign wizard and the data analysis area.
+            Native buttons keep keyboard access (Tab, Enter, Space). */}
+        <div
           className={cn(
-            "mt-2 px-10 text-base",
+            "mt-2 grid w-full gap-4 sm:grid-cols-2",
             anim("animate-in fade-in fill-mode-both"),
           )}
           style={duration}
+          data-section="landing-options"
         >
-          {t("landing.cta")}
-        </Button>
+          <LandingCard
+            icon={<Rocket className="size-6" aria-hidden />}
+            title={t("landing.start.title")}
+            description={t("landing.start.description")}
+            onClick={onStart}
+            reducedMotion={prefersReducedMotion}
+            section="start-campaign"
+          />
+          <LandingCard
+            icon={<BarChart3 className="size-6" aria-hidden />}
+            title={t("landing.analysis.title")}
+            description={t("landing.analysis.description")}
+            onClick={onAnalyze}
+            reducedMotion={prefersReducedMotion}
+            section="data-analysis"
+          />
+        </div>
       </div>
     </main>
+  )
+}
+
+/**
+ * One of the two Landing option cards. A native `<button>` so it is reachable
+ * and activatable by keyboard; hover/press motion is dropped when the user
+ * prefers reduced motion.
+ */
+function LandingCard({
+  icon,
+  title,
+  description,
+  onClick,
+  reducedMotion,
+  section,
+}: {
+  icon: ReactNode
+  title: string
+  description: string
+  onClick: () => void
+  reducedMotion: boolean
+  section: string
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      data-section={section}
+      className={cn(
+        "flex flex-col items-center gap-3 rounded-xl border bg-card p-6 text-center text-card-foreground shadow",
+        "outline-none hover:border-team-blue focus-visible:ring-2 focus-visible:ring-team-blue",
+        !reducedMotion && "transition-all hover:-translate-y-0.5 hover:shadow-md",
+      )}
+    >
+      <span className="flex size-12 items-center justify-center rounded-full bg-muted text-team-blue">
+        {icon}
+      </span>
+      <span className="text-lg font-semibold">{title}</span>
+      <span className="text-sm text-muted-foreground">{description}</span>
+    </button>
   )
 }
 

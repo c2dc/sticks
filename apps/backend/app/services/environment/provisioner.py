@@ -70,11 +70,17 @@ from typing import Any, Protocol, runtime_checkable
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.models.enums import TranslationSource
+from app.services.ai.phase_log import PhaseLogRecorder
 from app.services.containment import (
     ContainerInspector,
     IsolationResult,
-    inspect_isolation,
+)
+from app.services.containment.docker_engine_query import (
+    DockerEngineQuery,
+    DockerSdkEngineQuery,
+    DockerUnavailable,
 )
 from app.services.curated_case_models import CaseData
 from app.services.curated_case_reader import (
@@ -82,6 +88,7 @@ from app.services.curated_case_reader import (
     is_curated,
     list_curated_names,
 )
+from app.services.environment.address_allocator import AddressAllocator
 from app.services.environment.compose_executor import (
     CommandResult,
     ComposeExecutor,
@@ -89,24 +96,67 @@ from app.services.environment.compose_executor import (
     LogLine,
 )
 from app.services.environment.egress import (
-    EGRESS_NETWORK,
     DockerEgressProber,
     DockerEgressWindow,
     EgressProber,
     EgressVerdict,
     EgressWindow,
-    attack_networks_for,
-    attack_networks_with_ip_for,
+    attack_networks_of,
     egress_lost,
+    egress_network_for,
 )
 from app.services.environment.health import (
     ContainerStateInspector,
     HealthSummary,
     inspect_health,
 )
+from app.services.environment.image_inspector import DockerImageInspector, ImageInspector
+from app.services.environment.image_resolver import ImageResolver
+from app.services.environment.image_usage import ImageUsageStore
+from app.services.environment.lab_teardown import LabTeardown, read_live_lab_config
+from app.services.environment.lab_topology import (
+    FIXED_ATTACKERS,
+    LabConfigDrift,
+    LiveLabConfig,
+    diff_lab_config,
+)
+from app.services.environment.network_allocator import NetworkAllocator
+from app.services.environment.network_plan_proposer import NetworkPlanProposer
+from app.services.environment.network_plan_resolver import (
+    DefaultReservedContextReader,
+    NetworkPlanAudit,
+    NetworkPlanResolver,
+)
+from app.services.environment.network_plan_validator import NetworkPlanValidator
 from app.services.environment.operationalization import (
     EnvironmentParameters,
     EnvironmentPlatform,
+)
+from app.services.environment.preparation import PreparationDecider, PreparationPhase
+from app.services.environment.safety_gate import SafetyGate
+from app.services.environment.target_pipeline import (
+    PipelineDeps,
+    StepFailure,
+    TargetPipeline,
+    TargetProvisioningContext,
+    TargetView,
+)
+from app.services.environment.target_plan import (
+    RuleNetworkPlanner,
+    RuleTargetPlanner,
+    TargetPlanner,
+)
+from app.services.environment.target_preparer import TargetPreparer
+from app.services.environment.target_registry import (
+    RunTargetStore,
+    RunTargetWriter,
+    SafetyDecisionPoint,
+)
+from app.services.environment.target_runtime import (
+    DockerCliLabNetworkManager,
+    DockerCliTargetRuntime,
+    LabNetworkManager,
+    TargetRuntime,
 )
 from app.services.environment.target_setup import (
     DockerTargetSetup,
@@ -114,34 +164,9 @@ from app.services.environment.target_setup import (
     TargetSetup,
     classify_commands,
 )
-from app.services.environment.topology_builder import (
-    HOST_CONTAINERS,
-    HOST_ROLES,
-    TopologyResponse,
-    build_hosts,
-    build_mermaid,
-    build_networks,
-    compose_path,
-    target_container_names,
-)
+from app.services.environment.topology_builder import TopologyResponse, compose_path
+from app.services.environment.topology_service import TopologyService
 from app.services.environment.vm_confirmation_gate import VmConfirmationRecord
-
-
-def _is_target_host(container: str | None) -> bool:
-    """Tell whether a host reference is NOT an attacker host (``caldera``/``kali``).
-
-    ``container`` may be the logical name (``caldera``) or the real container name
-    (``sticks-caldera-attacker``). Attacker hosts sit on the management bridge on
-    purpose, so they never enter the isolation check nor the build_online/
-    runtime_isolated subphases. Unknown names are kept (treated as targets).
-    """
-    if not container:
-        return False
-    for host, role in HOST_ROLES.items():
-        if role == "attacker" and container in (host, HOST_CONTAINERS.get(host, host)):
-            return False
-    return True
-
 
 # ---------------------------------------------------------------------------
 # Typed the environment phase output DTOs (task 7.1)
@@ -325,6 +350,14 @@ class ProvisionedEnvironment(BaseModel):
             Caldera in the attack flow order (Req. 5.2, 9.5).
         origin: Provisioning origin — ``curadoria_humana`` today; extensible to
             ``ai_generated`` without changing the model (Req. 16.3, 16.4).
+        run_id: The Run the targets belong to (teardown and the safety gate need it).
+        targets: The registered targets (:class:`TargetView`), each with its status,
+            image facts and ``(network, leased IP)`` attachments. :attr:`ready` requires at
+            least one and every one ``isolated_verified``.
+        target_plan_hash: Hash of the final Target_Plan (it covers the specs and the
+            Network_Specs, never subnets or addresses).
+        bound_commands: The Step_Arguments after address binding, by step id.
+        failure_cause: Stable cause code of the failure, when the design names one.
         subphases: :class:`SubphaseSummary` with the outcome of the environment-phase
             subphases build_online (Build online) / runtime_isolated (Runtime isolated) — the online
             prerequisites, the egress window closure, the positively-verified
@@ -354,6 +387,11 @@ class ProvisionedEnvironment(BaseModel):
     campaign_id: str
     platform: EnvironmentPlatform = EnvironmentPlatform.CONTAINER
     target_containers: list[str] = Field(default_factory=list)
+    run_id: int | None = None
+    targets: list[TargetView] = Field(default_factory=list)
+    target_plan_hash: str | None = None
+    # Step_Argument id -> command with every role token rendered into a leased address.
+    bound_commands: dict[str, str] = Field(default_factory=dict)
     compose_file: str | None = None
     isolation: IsolationSummary = Field(default_factory=IsolationSummary)
     health: HealthSummary = Field(default_factory=HealthSummary)
@@ -363,6 +401,9 @@ class ProvisionedEnvironment(BaseModel):
     origin: TranslationSource = TranslationSource.HUMAN_CURATION
     failed_step: str | None = None
     error_message: str | None = None
+    # Stable cause code of the failure when the design names one (``lab_config_drift``,
+    # ``network_plan_invalid``, ...); ``None`` otherwise.
+    failure_cause: str | None = None
 
     @property
     def ready(self) -> bool:
@@ -381,6 +422,8 @@ class ProvisionedEnvironment(BaseModel):
         """
         return (
             self.failed_step is None
+            and bool(self.targets)
+            and all(t.status == "isolated_verified" for t in self.targets)
             and self.health.approved
             and self.loaded_abilities
             and self.isolation.approved
@@ -567,8 +610,12 @@ class EnvironmentProvisioner(Protocol):
         params: EnvironmentParameters,
         *,
         on_log: Callable[[LogLine], None] = lambda _l: None,
+        context: TargetProvisioningContext | None = None,
     ) -> ProvisionedEnvironment:
         """Create/prepare the environment from ``params`` and return the output.
+
+        ``context`` carries the Run-scoped input of the dynamic target steps (run id, the
+        Plan_Seed, the Step_Arguments). Without it the call fails closed at ``plan_targets``.
 
         It runs the provisioning as an **ordered and observable pipeline** of
         steps — ``subir_conteineres`` → ``aguardar_saude`` → ``carregar_abilities``
@@ -643,32 +690,21 @@ class EnvironmentProvisioner(Protocol):
 
 
 class CurationEnvironmentProvisioner:
-    """Curation implementation of the :class:`EnvironmentProvisioner` seam (Req. 5.4, 5.5, 5.7).
+    """Curation implementation of the :class:`EnvironmentProvisioner` seam.
 
-    This iteration **does not provision dynamically**: the environment is the
-    static ``docker/docker-compose.yml`` lab. Curation only:
+    The two attackers (``caldera-attacker`` and ``kali-attacker``) come from the compose lab.
+    Every target is dynamic: ``provision`` creates, per Run, the target containers and the
+    internal target networks of the approved network plan, registers them in ``run_targets``,
+    identifies them by Docker labels and judges every network change and the final pre-flight
+    on a fresh live snapshot through the :class:`SafetyGate` ("cannot verify" is "not
+    isolated"). See :meth:`provision` for the step order.
 
-    1. **Exposes the topology** of the contained environment — hosts,
-       ``internal: true`` networks and the Mermaid diagram — built from the static
-       map reused from :mod:`app.services.environment.topology_builder` (the same
-       IP/subnet source of truth as the containment pre-flight, **without
-       duplicating** the map).
-    2. **Verifies the isolation** of the target containers via
-       :func:`app.services.containment.inspect_isolation`, with an **injectable**
-       :class:`~app.services.containment.ContainerInspector` (a fake inspector in
-       the tests — no Docker daemon; the real adapter in production when ``None``).
-       It verifies exactly the containers the execution phase will attack
-       (:func:`...topology_builder.container_names`).
+    ``prepare`` (the read-only compatibility path of the topology endpoints) verifies the
+    latest Run of the campaign through :class:`TopologyService` and the gate, on a fresh live
+    snapshot.
 
-    **Read-only / no-network / no-AI guarantee:** no path of this implementation
-    starts, creates or modifies containers/networks, accesses the network or
-    invokes AI — all the Docker inspection is read-only and sits behind the
-    injected inspector (Req. 5.5).
-
-    It satisfies :class:`EnvironmentProvisioner` structurally — it exposes
-    ``origin``/``provision``/``deprovision`` (the environment phase seam) plus ``prepare``
-    (environment compat.) — without explicit inheritance, exactly the point of the
-    seam; it stamps ``curadoria_humana`` on the output (Req. 16.3).
+    It satisfies :class:`EnvironmentProvisioner` structurally, without explicit inheritance,
+    and stamps ``curadoria_humana`` on the output (Req. 16.3).
 
     _Requirements: 5.4, 5.5, 5.7, 9.1, 9.8, 16.3_
     """
@@ -684,6 +720,18 @@ class CurationEnvironmentProvisioner:
         egress_window: EgressWindow | None = None,
         egress_prober: EgressProber | None = None,
         target_setup: TargetSetup | None = None,
+        target_runtime: TargetRuntime | None = None,
+        network_manager: LabNetworkManager | None = None,
+        engine_query: DockerEngineQuery | None = None,
+        safety_gate: SafetyGate | None = None,
+        target_planner: TargetPlanner | None = None,
+        target_preparer: TargetPreparer | None = None,
+        network_allocator: NetworkAllocator | None = None,
+        address_allocator: AddressAllocator | None = None,
+        image_resolver_factory: Callable[[Session], ImageResolver] | None = None,
+        image_inspector_factory: Callable[[Session], ImageInspector] | None = None,
+        network_resolver_factory: Callable[[PhaseLogRecorder | None], NetworkPlanResolver]
+        | None = None,
     ) -> None:
         """Assemble the curation provisioner with injectable dependencies.
 
@@ -719,6 +767,17 @@ class CurationEnvironmentProvisioner:
                 injected (never on import); the tests inject a daemon-free *fake*.
                 Here it is only **stored** to be passed on to the health step in
                 task 3.2.
+            target_runtime: Creates, labels and removes the target containers and pulls
+                images (``DockerCliTargetRuntime`` in production, built lazily).
+            network_manager: Creates the per-Run internal target networks
+                (``DockerCliLabNetworkManager`` in production, built lazily).
+            engine_query: Read-only Docker Engine view used by the gate, the allocators
+                and the lab drift check (``DockerSdkEngineQuery`` in production).
+            safety_gate: The :class:`SafetyGate`. Built per Run with the Run's Phase_Log
+                recorder as audit when not injected.
+            target_planner, target_preparer, network_allocator, address_allocator,
+            image_resolver_factory, image_inspector_factory, network_resolver_factory:
+                Seams of the target steps. Each has a production default built lazily.
         """
         self._inspector = inspector
         self._session_factory = session_factory
@@ -728,6 +787,17 @@ class CurationEnvironmentProvisioner:
         self._egress_window = egress_window
         self._egress_prober = egress_prober
         self._target_setup = target_setup
+        self._target_runtime = target_runtime
+        self._network_manager = network_manager
+        self._engine_query = engine_query
+        self._safety_gate = safety_gate
+        self._target_planner = target_planner
+        self._target_preparer = target_preparer
+        self._network_allocator = network_allocator
+        self._address_allocator = address_allocator
+        self._image_resolver_factory = image_resolver_factory
+        self._image_inspector_factory = image_inspector_factory
+        self._network_resolver_factory = network_resolver_factory
 
     def _open_session(self) -> Session:
         """Open a short-lived database session (lazy default: ``SessionLocal``)."""
@@ -756,35 +826,6 @@ class CurationEnvironmentProvisioner:
     def origin(self) -> TranslationSource:
         """Stamp ``curadoria_humana`` on the environment phase output (Req. 16.3)."""
         return TranslationSource.HUMAN_CURATION
-
-    def _target_containers(self, params: EnvironmentParameters) -> list[str]:
-        """Resolve the target containers to verify from the ``params``.
-
-        Prefers the containers resolved in the ``hosts`` of the
-        :class:`~app.services.environment.operationalization.EnvironmentParameters`
-        (derived from the curated attack flow commands); falls back to the curated lab's
-        containers (:func:`...topology_builder.container_names`) when the
-        parameters resolved none (Req. 9.4) — and that fallback is the
-        **target** containers only (not the attacker/C2 hosts), consistent with
-        the Execution gate. Preserves order and removes duplicates.
-        """
-        resolved: list[str] = []
-        for host in params.hosts:
-            if not _is_target_host(host.container):
-                continue
-            if host.container:
-                # Resolve the host's logical name (e.g. ``nginx``, ``db``) to the
-                # lab's real ``container_name`` (e.g. ``sticks-nginx-target``,
-                # ``sticks-mariadb-target``) via the stable ``HOST_CONTAINERS`` map,
-                # so the read-only health/isolation inspection finds the container
-                # by the name Docker knows. Already-resolved names (or ones with no
-                # mapping) are preserved. Removes duplicates, preserves order.
-                name = HOST_CONTAINERS.get(host.container, host.container)
-                if name not in resolved:
-                    resolved.append(name)
-        if resolved:
-            return resolved
-        return target_container_names()
 
     def _get_caldera(self) -> CalderaLoader:
         """Return the Caldera client, building a real one lazily if needed.
@@ -817,19 +858,69 @@ class CurationEnvironmentProvisioner:
             self._compose_executor = DockerComposeExecutor()
         return self._compose_executor
 
-    def _get_egress_window(self) -> EgressWindow:
-        """Return the egress-window seam, building the production one lazily.
+    def _build_deps(self, context: TargetProvisioningContext) -> PipelineDeps:
+        """Assemble the collaborators of the target steps, using the injected ones first.
 
-        In production (``egress_window is None``) a :class:`DockerEgressWindow`
-        wrapping the :meth:`_get_compose_executor` is built here, on the first
-        need to open/close a host's egress window during subphase build_online — never on
-        import, so importing this module never opens a subprocess nor touches the
-        Docker daemon. The tests inject a *fake* in the constructor and this path
-        is not touched (Req. 5.1, 5.2, 5.3).
+        The production defaults are built here, never on import, so importing this module
+        never touches Docker or the database. ``DockerUnavailable`` propagates when the
+        Docker Engine cannot be reached (the caller fails the step, fail-closed).
         """
-        if self._egress_window is None:
-            self._egress_window = DockerEgressWindow(self._get_compose_executor())
-        return self._egress_window
+        engine = self._engine_query or DockerSdkEngineQuery.from_env()
+        store = RunTargetStore(self._open_session)
+        recorder = context.recorder
+
+        def audit(entry: dict[str, Any]) -> None:
+            if recorder is not None:
+                fields = {k: v for k, v in entry.items() if k != "type"}
+                recorder.record(str(entry.get("type", "safety_snapshot")), **fields)
+
+        gate = self._safety_gate or SafetyGate(
+            engine, store, audit if recorder is not None else None
+        )
+        settings = get_settings()
+
+        def default_resolver(chat_recorder: PhaseLogRecorder | None) -> NetworkPlanResolver:
+            enabled = settings.network_plan_proposer_enabled
+            return NetworkPlanResolver(
+                proposer=NetworkPlanProposer(recorder=chat_recorder, enabled=enabled),
+                validator=NetworkPlanValidator(),
+                rules=RuleNetworkPlanner(),
+                context_reader=DefaultReservedContextReader(self._open_session, engine),
+                audit=NetworkPlanAudit(chat_recorder, session_factory=self._open_session),
+                enabled=enabled,
+            )
+
+        return PipelineDeps(
+            session_factory=self._open_session,
+            planner=self._target_planner or RuleTargetPlanner(),
+            image_resolver_factory=self._image_resolver_factory or (lambda s: ImageResolver(s)),
+            image_inspector_factory=self._image_inspector_factory
+            or (lambda s: DockerImageInspector(s)),
+            decider=PreparationDecider(),
+            preparer=self._target_preparer or TargetPreparer(),
+            runtime=self._target_runtime or DockerCliTargetRuntime(),
+            network_manager=self._network_manager or DockerCliLabNetworkManager(engine),
+            network_allocator=self._network_allocator
+            or NetworkAllocator(self._open_session, engine),
+            address_allocator=self._address_allocator or AddressAllocator(self._open_session),
+            engine=engine,
+            gate=gate,
+            targets_store=store,
+            targets_writer=RunTargetWriter(self._open_session),
+            image_usage=ImageUsageStore(self._open_session),
+            network_resolver_factory=self._network_resolver_factory or default_resolver,
+        )
+
+    def _egress_window_for(self, run_id: int, gate: SafetyGate) -> EgressWindow:
+        """Return the egress window of the Run, built with the real :class:`SafetyGate`.
+
+        An injected window (tests) wins. The production window is created per Run because it
+        carries the run id (egress network name) and the gate that approves every network
+        change: it is never built without a gate (fail-closed).
+        """
+        if self._egress_window is not None:
+            return self._egress_window
+        return DockerEgressWindow(self._get_compose_executor(), gate, run_id=run_id)
 
     def _get_egress_prober(self) -> EgressProber:
         """Return the egress-prober seam, building the production one lazily.
@@ -856,38 +947,6 @@ class CurationEnvironmentProvisioner:
         if self._target_setup is None:
             self._target_setup = DockerTargetSetup(self._get_compose_executor())
         return self._target_setup
-
-    def _subphases_supported(self) -> bool:
-        """Whether the build_online/runtime_isolated network/exec orchestration can actually run.
-
-        The subphases mutate container networks (``attach``/``detach``) and run
-        ``exec`` setup commands through the :class:`ComposeExecutor` extension
-        introduced for this spec (task 2). They can run when **either** a
-        subphase seam was explicitly injected (the tests that exercise build_online/runtime_isolated),
-        **or** the resolved compose executor exposes the extended
-        ``attach_network``/``detach_network``/``exec_in`` surface (production's
-        :class:`DockerComposeExecutor`).
-
-        When none of the seams is injected **and** the injected executor predates
-        the task-2 extension (an ``up``/``down``-only fake), the orchestration
-        degrades to the inherited placeholder: it skips the network/exec work and
-        reports a satisfied :class:`SubphaseSummary` — so the earlier environment-phase
-        suites, which inject such executors and resolve hosts with no curated
-        ``vulnerabilities``, keep their behavior (``ready`` and no subphase log
-        lines) unchanged. The containment logic is unaffected on the real path.
-        """
-        if (
-            self._egress_window is not None
-            or self._egress_prober is not None
-            or self._target_setup is not None
-        ):
-            return True
-        executor = self._get_compose_executor()
-        return (
-            hasattr(executor, "attach_network")
-            and hasattr(executor, "detach_network")
-            and hasattr(executor, "exec_in")
-        )
 
     @staticmethod
     def _ordered_abilities(case: CaseData) -> list[Any]:
@@ -1005,37 +1064,37 @@ class CurationEnvironmentProvisioner:
             return False
         return True
 
-    def _host_targets(self, params: EnvironmentParameters) -> list[tuple[Any, str]]:
-        """Pair each resolved host with its real lab container name.
+    @staticmethod
+    def _setup_commands(
+        params: EnvironmentParameters, pipeline: TargetPipeline, role_key: str
+    ) -> list[str]:
+        """The ``vulnerabilities`` setup commands of the hosts that name ``role_key``.
 
-        Mirrors :meth:`_target_containers`' resolution (the host's logical name —
-        ``nginx``/``db`` — mapped to the lab's real ``container_name`` via
-        :data:`HOST_CONTAINERS`), but keeps the originating
-        :class:`~app.services.environment.operationalization.TargetHost` so the
-        subphases can read its ``vulnerabilities``. Hosts with no resolved
-        container are skipped (they carry nothing for build_online/runtime_isolated to act on), and
-        duplicate containers are removed while preserving order.
+        Attacker hosts never get setup commands. A host label that names no planned role (or
+        several) feeds no target, except when the plan has a single role: then every
+        non-attacker host feeds it.
         """
-        pairs: list[tuple[Any, str]] = []
-        seen: set[str] = set()
+        attackers = {h.name.lower() for h in FIXED_ATTACKERS} | {
+            h.container.lower() for h in FIXED_ATTACKERS
+        }
+        commands: list[str] = []
         for host in params.hosts:
-            if not host.container or not _is_target_host(host.container):
+            names = {(host.label or "").lower(), (host.container or "").lower()}
+            if names & attackers or (host.host_type or "").lower() == "attacker":
                 continue
-            name = HOST_CONTAINERS.get(host.container, host.container)
-            if name in seen:
+            if pipeline.role_for_host_label(host.label or "") != role_key:
                 continue
-            seen.add(name)
-            pairs.append((host, name))
-        return pairs
+            commands.extend(host.vulnerabilities)
+        return commands
 
-    def _fail_safe(self, container: str, *, on_log: Callable[[LogLine], None]) -> None:
-        """Best-effort close of a host's egress window on a failure path (Req. 8.3).
+    def _fail_safe(
+        self, egress: EgressWindow, container: str, *, on_log: Callable[[LogLine], None]
+    ) -> None:
+        """Best-effort close of a target's egress window on a failure path (Req. 11.5).
 
-        No error path of build_online/runtime_isolated may leave a target with egress open. This closes
-        the egress window of a single ``container`` best-effort — any error while
-        closing is swallowed (the goal is to not leave egress open, never to raise
-        a secondary failure that masks the original cause). It emits a ``build_online``
-        marker line so the console reflects the safety action.
+        No error path of build_online/runtime_isolated may leave a target with egress open.
+        Any error while closing is swallowed: the goal is to not leave egress open, never to
+        raise a secondary failure that masks the original cause.
         """
         on_log(
             LogLine(
@@ -1045,56 +1104,65 @@ class CurationEnvironmentProvisioner:
                 subphase="build_online",
             )
         )
-        # Swallow: the fail-safe must never raise over the original failure.
         with contextlib.suppress(Exception):
-            self._get_egress_window().close(container, on_log=on_log)
+            egress.close(container, on_log=on_log)
 
-    def _fail_safe_all(self, containers: list[str], *, on_log: Callable[[LogLine], None]) -> None:
-        """Best-effort close every host's egress window (Req. 8.3, 8.4).
-
-        Used when an unexpected exception escapes the per-host build_online loop: it closes
-        the egress window of **all** targets so no host is left reachable from the
-        internet, regardless of which host was mid-window when the failure hit.
-        """
+    def _fail_safe_all(
+        self,
+        egress: EgressWindow,
+        containers: list[str],
+        *,
+        on_log: Callable[[LogLine], None],
+    ) -> None:
+        """Best-effort close of every registered target's egress window (Req. 11.5)."""
         for container in containers:
-            self._fail_safe(container, on_log=on_log)
+            self._fail_safe(egress, container, on_log=on_log)
 
     def _run_subphases(
         self,
         params: EnvironmentParameters,
+        pipeline: TargetPipeline,
+        gate: SafetyGate,
         *,
         on_log: Callable[[LogLine], None],
     ) -> _SubphaseOutcome:
-        """Run subphase build_online (Build online) then runtime_isolated (Runtime isolated) — Req. 1-5.
+        """Run subphase build_online then runtime_isolated over the registered targets.
 
-        Strict order (Req. 1.2, 1.3): runtime_isolated only begins once build_online has completed for
-        **all** hosts; if build_online fails for any host, runtime_isolated never runs. Every network
-        transition is ``detach`` before ``attach`` (one way at a time), and no
-        error path leaves a target with egress open (``_fail_safe`` — Req. 8.3).
+        The targets come from ``run_targets`` (``RunTargetStore``), never from a static map.
+        Strict order: runtime_isolated only begins once build_online has completed for **all**
+        targets. Every network change is followed by a ``SafetyGate`` check inside the egress
+        window (detach, check, attach egress, check, detach egress, check) and after
+        re-isolation (attached set equals the target's own planned ``(network, leased IP)``
+        pairs, no other network, no egress). No error path leaves a target with egress open.
 
-        build_online (``build_online``/``encerrar_egresso``), per host: classify the host's
-        ``vulnerabilities``; open the egress window (detach attack nets → attach
-        egress); apply the ONLINE commands; close the window. runtime_isolated
-        (``reisolar``/``verificar_egresso``/``setup_offline``/``carregar_abilities``):
-        reattach the attack networks; probe every host and require
-        :func:`egress_lost`; apply the OFFLINE commands; load the ordered Abilities
-        + Adversary into Caldera (moved here, after the offline setup — Req. 3.4).
-
-        Returns a :class:`_SubphaseOutcome`: ``failed_step is None`` with the
-        satisfied summary on success, or the offending ``failed_step`` + cause (and
-        the partial summary) on failure.
+        build_online, per target: the ``runtime_online`` preparation steps and the ONLINE
+        setup commands run inside the target's own egress window, one target at a time.
+        runtime_isolated: re-isolate every target, probe every target (``egress_lost``), then
+        apply the OFFLINE setup and the ``runtime_offline`` steps. Loading the Abilities is a
+        separate step that runs after address binding.
         """
-        host_targets = self._host_targets(params)
-        containers = [c for _h, c in host_targets]
-        egress = self._get_egress_window()
+        records = pipeline.expected_targets()
+        containers = [r.container_name for r in records]
+        if not records:
+            return _SubphaseOutcome.failure(
+                "build_online",
+                "no registered target to build online (fail-closed)",
+                summary=SubphaseSummary(),
+            )
+        egress = self._egress_window_for(pipeline.run_id, gate)
         setup = self._get_target_setup()
         prober = self._get_egress_prober()
-        attack_nets = attack_networks_for(containers)
+        executor = self._get_compose_executor()
+        attack_nets = attack_networks_of(pipeline.run_id, pipeline.network_leases)
+        commands = {
+            r.role_key: classify_commands(self._setup_commands(params, pipeline, r.role_key))
+            for r in records
+        }
 
         # ===== build_online (Build, online) ============================
         try:
-            for host, container in host_targets:
-                classified = classify_commands(list(host.vulnerabilities))
+            for record in records:
+                container = record.container_name
                 on_log(
                     LogLine(
                         step="build_online",
@@ -1105,14 +1173,25 @@ class CurationEnvironmentProvisioner:
                 )
                 window = egress.open(container, attack_nets, on_log=on_log)
                 if not window.opened:
-                    self._fail_safe(container, on_log=on_log)
+                    self._fail_safe_all(egress, containers, on_log=on_log)
                     return _SubphaseOutcome.failure(
                         "build_online",
                         window.reason or f"failed to open the egress window of {container}",
                         summary=SubphaseSummary(),
                     )
 
-                online = [c for c in classified if c.phase is SetupPhase.ONLINE]
+                runtime_failure = pipeline.run_runtime_steps(
+                    record, PreparationPhase.RUNTIME_ONLINE, executor
+                )
+                if runtime_failure is not None:
+                    self._fail_safe_all(egress, containers, on_log=on_log)
+                    return _SubphaseOutcome.failure(
+                        runtime_failure.step,
+                        runtime_failure.message,
+                        summary=SubphaseSummary(),
+                    )
+
+                online = [c for c in commands[record.role_key] if c.phase is SetupPhase.ONLINE]
                 applied = setup.apply(
                     container,
                     online,
@@ -1123,9 +1202,7 @@ class CurationEnvironmentProvisioner:
                 closed = egress.close(container, on_log=on_log)
 
                 if applied.code != 0:
-                    # Build failed: the window is already closed above, but run the
-                    # fail-safe to guarantee no egress remains (idempotent close).
-                    self._fail_safe(container, on_log=on_log)
+                    self._fail_safe_all(egress, containers, on_log=on_log)
                     return _SubphaseOutcome.failure(
                         "build_online",
                         f"failed to install the online prerequisites of "
@@ -1133,64 +1210,71 @@ class CurationEnvironmentProvisioner:
                         summary=SubphaseSummary(),
                     )
                 if not closed.closed:
-                    self._fail_safe(container, on_log=on_log)
+                    self._fail_safe_all(egress, containers, on_log=on_log)
                     return _SubphaseOutcome.failure(
                         "encerrar_egresso",
                         closed.reason or f"failed to close the egress window of {container}",
                         summary=SubphaseSummary(),
                     )
         except Exception as exc:  # noqa: BLE001 -- subphase failure is reported and the egress fail-safe runs
-            self._fail_safe_all(containers, on_log=on_log)
+            self._fail_safe_all(egress, containers, on_log=on_log)
             return _SubphaseOutcome.failure(
                 "build_online",
                 f"unexpected failure in the build_online subphase: {exc}",
                 summary=SubphaseSummary(),
             )
 
-        # build_online completed for ALL hosts; the egress window is closed everywhere.
+        # build_online completed for ALL targets; the egress window is closed everywhere.
         summary = SubphaseSummary(build_online_ok=True, egress_closed=True)
 
         # ===== runtime_isolated (Runtime, isolated) =====================
-        # reisolar: reattach the attack networks to every host (Req. 3.1).
+        # reisolar: attach exactly each target's planned networks with its leased address,
+        # then require the gate to approve the live attachment set (Req. 10.6, 11.6).
         try:
-            executor = self._get_compose_executor()
-            for container in containers:
-                # Reattach ONLY the networks this host belongs to, each with its
-                # FIXED compose IP, restoring the exact curated attack-plane
-                # topology (e.g. nginx -> kali-nginx@192.168.20.30 +
-                # nginx-db@192.168.30.30). Reattaching every network, or letting
-                # Docker assign a dynamic IP, breaks routing from the attacker to
-                # the target (the abilities target fixed IPs) - the bug this fixes.
-                for network, fixed_ip in attack_networks_with_ip_for(container):
-                    on_log(
-                        LogLine(
-                            step="reisolar",
-                            stream="info",
-                            text=(
-                                f"reisolando {container}: reatando {network}"
-                                + (f" ({fixed_ip})" if fixed_ip else "")
-                            ),
-                            subphase="runtime_isolated",
-                        )
+            reisolate = getattr(egress, "reisolate", None)
+            if reisolate is None:
+                self._fail_safe_all(egress, containers, on_log=on_log)
+                return _SubphaseOutcome.failure(
+                    "reisolar",
+                    "the egress window cannot verify re-isolation through the safety gate "
+                    "(fail-closed)",
+                    summary=summary,
+                )
+            for record in records:
+                container = record.container_name
+                try:
+                    planned = pipeline.attachments_of(record)
+                except ValueError as exc:
+                    self._fail_safe_all(egress, containers, on_log=on_log)
+                    return _SubphaseOutcome.failure("reisolar", str(exc), summary=summary)
+                on_log(
+                    LogLine(
+                        step="reisolar",
+                        stream="info",
+                        text=(
+                            f"reisolando {container}: "
+                            + ", ".join(f"{net} ({ip})" for net, ip in planned)
+                        ),
+                        subphase="runtime_isolated",
                     )
-                    result = executor.attach_network(container, network, on_log=on_log, ip=fixed_ip)
-                    if result.code != 0:
-                        self._fail_safe_all(containers, on_log=on_log)
-                        return _SubphaseOutcome.failure(
-                            "reisolar",
-                            f"failed to reattach attack network {network!r} to "
-                            f"{container!r} (code={result.code})",
-                            summary=summary,
-                        )
+                )
+                result = reisolate(record, planned, on_log=on_log)
+                if not result.reisolated:
+                    self._fail_safe_all(egress, containers, on_log=on_log)
+                    return _SubphaseOutcome.failure(
+                        "reisolar",
+                        result.reason or f"failed to re-isolate {container!r}",
+                        summary=summary,
+                    )
         except Exception as exc:  # noqa: BLE001 -- subphase failure is reported and the egress fail-safe runs
-            self._fail_safe_all(containers, on_log=on_log)
+            self._fail_safe_all(egress, containers, on_log=on_log)
             return _SubphaseOutcome.failure(
                 "reisolar",
                 f"unexpected failure while re-isolating: {exc}",
                 summary=summary,
             )
 
-        # verificar_egresso: positively verify the loss of egress for ALL hosts
+        # verificar_egresso: positively verify the loss of egress for ALL targets
         # BEFORE any offline setup (Req. 3.2, 5.4, 5.5). Fail-closed.
         verdicts: list[EgressVerdict] = []
         for container in containers:
@@ -1229,10 +1313,10 @@ class CurationEnvironmentProvisioner:
             return _SubphaseOutcome.failure("verificar_egresso", cause, summary=summary)
         summary = summary.model_copy(update={"egress_lost_verified": True})
 
-        # setup_offline: apply the OFFLINE commands per host (Req. 3.3).
-        for host, container in host_targets:
-            classified = classify_commands(list(host.vulnerabilities))
-            offline = [c for c in classified if c.phase is SetupPhase.OFFLINE]
+        # setup_offline: the ``runtime_offline`` steps and the OFFLINE commands per target.
+        for record in records:
+            container = record.container_name
+            offline = [c for c in commands[record.role_key] if c.phase is SetupPhase.OFFLINE]
             on_log(
                 LogLine(
                     step="setup_offline",
@@ -1241,6 +1325,13 @@ class CurationEnvironmentProvisioner:
                     subphase="runtime_isolated",
                 )
             )
+            runtime_failure = pipeline.run_runtime_steps(
+                record, PreparationPhase.RUNTIME_OFFLINE, executor
+            )
+            if runtime_failure is not None:
+                return _SubphaseOutcome.failure(
+                    runtime_failure.step, runtime_failure.message, summary=summary
+                )
             applied = setup.apply(
                 container,
                 offline,
@@ -1256,7 +1347,271 @@ class CurationEnvironmentProvisioner:
                 )
         summary = summary.model_copy(update={"offline_applied": True})
 
-        # carregar_abilities: ordered Abilities + Adversary into Caldera (Req. 3.4).
+        return _SubphaseOutcome(summary=summary)
+
+    @staticmethod
+    def _egress_cause(verdicts: list[EgressVerdict]) -> str:
+        """Derive the readable cause of an egress-verification failure (Req. 5.5, 8.1).
+
+        Identifies the hosts that still have egress (``egress_lost=False``) or whose
+        probe was inconclusive (``conclusive=False``, treated as egress present,
+        fail-closed). An empty list of verdicts fails closed with its own message.
+        """
+        if not verdicts:
+            return "no target host probed; the egress check fails fail-closed (empty list)"
+        offenders = [
+            f"{v.container} ({v.reason or ('egress present' if not v.egress_lost else 'inconclusive')})"
+            for v in verdicts
+            if not (v.egress_lost and v.conclusive)
+        ]
+        return "egress not proven lost: " + "; ".join(offenders)
+
+    @staticmethod
+    def _read_live_lab_config(engine: DockerEngineQuery) -> LiveLabConfig:
+        """Read the live attacker-plane and mgmt subnets and the attacker addresses.
+
+        A missing network or container reads as ``None`` (not a difference). An object that
+        exists but whose value cannot be read reads as a marker string that never equals the
+        setting, so it counts as drift (fail-closed). ``DockerUnavailable`` propagates.
+        """
+
+        return read_live_lab_config(engine)
+
+    @staticmethod
+    def _drift_message(drifts: Sequence[LabConfigDrift]) -> str:
+        """One line naming each setting, its configured value, the live value and the remedy."""
+        details = "; ".join(
+            f"{d.setting}: configured {d.configured}, live {d.live}" for d in drifts
+        )
+        return (
+            f"lab_config_drift: {details}. Remedy: set the value back in the repository-root "
+            "`.env`, or run `docker compose down` in ops/docker and start a new Run so Docker "
+            "recreates the network."
+        )
+
+    def _check_lab_drift(
+        self, engine: DockerEngineQuery, *, on_log: Callable[[LogLine], None]
+    ) -> StepFailure | None:
+        """Compare the live lab ranges with the settings, right after ``compose up``.
+
+        Fails closed: when the Engine cannot be read the lab is not claimed consistent.
+        """
+        step = "subir_conteineres"
+        try:
+            drifts = diff_lab_config(self._read_live_lab_config(engine))
+        except DockerUnavailable as exc:
+            message = f"cannot verify the lab configuration: docker engine unreachable ({exc})"
+            on_log(LogLine(step=step, stream="stderr", text=message))
+            return StepFailure(step, message, cause="docker_unavailable")
+        if not drifts:
+            return None
+        message = self._drift_message(drifts)
+        on_log(LogLine(step=step, stream="stderr", text=message))
+        return StepFailure(step, message, cause="lab_config_drift")
+
+    @staticmethod
+    def _safe_views(pipeline: TargetPipeline | None) -> list[TargetView]:
+        """The registered targets for the output. A read failure gives no target (fail-closed)."""
+        if pipeline is None:
+            return []
+        try:
+            return pipeline.target_views()
+        except Exception:  # noqa: BLE001 -- no targets in the output means ``ready`` is False
+            return []
+
+    @staticmethod
+    def _mark_failed(pipeline: TargetPipeline | None) -> None:
+        if pipeline is not None:
+            with contextlib.suppress(Exception):
+                pipeline.mark_failed()
+
+    def provision(
+        self,
+        params: EnvironmentParameters,
+        *,
+        on_log: Callable[[LogLine], None] = lambda _l: None,
+        context: TargetProvisioningContext | None = None,
+    ) -> ProvisionedEnvironment:
+        """Provision the Run's dynamic targets as a streaming **pipeline of steps**.
+
+        Order (each step returns early with ``failed_step`` and the cause on failure):
+
+        1. ``subir_conteineres`` — ``compose up`` of the two attackers, then the
+           Lab_Config_Drift check on the live subnets and attacker addresses (cause
+           ``lab_config_drift``), before any target network exists.
+        2. ``plan_targets``, ``resolve_image``, ``inspect_image``, ``decide_preparation``,
+           ``prepare_target`` — one image per target, inspected and prepared if needed.
+        3. ``plan_networks`` — the network plan: the agent proposes, the validator decides
+           (cause ``network_plan_invalid`` when even the rules plan is rejected).
+        4. ``allocate_networks``, ``create_networks``, ``allocate_addresses``,
+           ``create_targets`` — loops over the approved plan's networks and over each
+           target's own planned networks (no step assumes two networks).
+        5. ``aguardar_saude`` — health of the registered targets.
+        6. ``build_online``, ``encerrar_egresso``, ``reisolar``, ``verificar_egresso``,
+           ``setup_offline`` — per registered target, each network change checked by the gate.
+        7. ``bind_addresses`` — role tokens become leased addresses.
+        8. ``carregar_abilities`` — only after binding.
+        9. ``verificar_isolamento`` — the gate's pre-flight over the union of expected and
+           discovered targets and networks. Only an approved pre-flight moves the targets to
+           ``isolated_verified``, which :attr:`ProvisionedEnvironment.ready` requires.
+
+        Nothing is verified from a static map: a read that fails is "not isolated".
+
+        Args:
+            params: The operationalization phase output.
+            on_log: Callback for each :class:`LogLine`, in order.
+            context: Run-scoped input (run id, Plan_Seed, Step_Arguments, recorder). Without
+                it the call fails closed at ``plan_targets`` before touching Docker.
+        """
+        pipeline: TargetPipeline | None = None
+
+        def _output(
+            *,
+            isolation: IsolationResult | None = None,
+            health: HealthSummary | None = None,
+            loaded_abilities: bool = False,
+            subphases: SubphaseSummary | None = None,
+            failed_step: str | None = None,
+            error_message: str | None = None,
+            failure_cause: str | None = None,
+        ) -> ProvisionedEnvironment:
+            """Build the typed output, filling the summaries not yet computed."""
+            targets = self._safe_views(pipeline)
+            return ProvisionedEnvironment(
+                campaign_id=params.campaign_id,
+                platform=params.platform,
+                target_containers=[t.container_name for t in targets],
+                run_id=context.run_id if context is not None else None,
+                targets=targets,
+                target_plan_hash=(pipeline.plan.plan_hash or None) if pipeline else None,
+                bound_commands=dict(pipeline.bound_commands) if pipeline else {},
+                compose_file=compose_path(),
+                isolation=(
+                    IsolationSummary.from_isolation_result(isolation)
+                    if isolation is not None
+                    else IsolationSummary()
+                ),
+                health=health if health is not None else HealthSummary(),
+                loaded_abilities=loaded_abilities,
+                subphases=subphases if subphases is not None else SubphaseSummary(),
+                origin=self.origin(),
+                failed_step=failed_step,
+                error_message=error_message,
+                failure_cause=failure_cause,
+            )
+
+        if context is None:
+            message = (
+                "no target provisioning context (run id and plan seed) was supplied; "
+                "nothing was started"
+            )
+            on_log(LogLine(step="plan_targets", stream="stderr", text=message))
+            return _output(
+                failed_step="plan_targets",
+                error_message=message,
+                failure_cause="missing_target_context",
+            )
+
+        # --- Step 1: subir_conteineres (docker compose up -d --wait) — Req. 3.1.
+        up_result = self._get_compose_executor().up(compose_path(), on_log=on_log)
+        if up_result.code != 0:
+            # A build failure (step ``construir_imagens``) is its own step; the
+            # executor's last line already names the service that failed.
+            if up_result.lines and up_result.lines[-1].step == "construir_imagens":
+                return _output(
+                    failed_step="construir_imagens",
+                    error_message=up_result.lines[-1].text,
+                )
+            cause = self._up_cause(up_result)
+            return _output(failed_step="subir_conteineres", error_message=cause)
+
+        try:
+            deps = self._build_deps(context)
+        except (DockerUnavailable, RuntimeError, OSError) as exc:
+            message = f"cannot read the Docker Engine: {exc}"
+            on_log(LogLine(step="subir_conteineres", stream="stderr", text=message))
+            return _output(
+                failed_step="subir_conteineres",
+                error_message=message,
+                failure_cause="docker_unavailable",
+            )
+
+        # --- Lab_Config_Drift, before plan_targets and before any target network (Req. 19.9).
+        drift = self._check_lab_drift(deps.engine, on_log=on_log)
+        if drift is not None:
+            return _output(
+                failed_step=drift.step, error_message=drift.message, failure_cause=drift.cause
+            )
+
+        active = TargetPipeline(deps, context, params.campaign_id, on_log=on_log)
+        pipeline = active
+
+        # --- Steps 2 to 4: plan_targets ... create_targets.
+        sequence: tuple[Callable[[], StepFailure | None], ...] = (
+            lambda: active.plan_targets(params),
+            active.resolve_image,
+            active.inspect_image,
+            active.decide_preparation,
+            active.prepare_target,
+            active.plan_networks,
+            active.allocate_networks,
+            active.create_networks,
+            active.allocate_addresses,
+            active.create_targets,
+        )
+        for run_step in sequence:
+            failure = run_step()
+            if failure is not None:
+                on_log(LogLine(step=failure.step, stream="stderr", text=failure.message))
+                self._mark_failed(active)
+                return _output(
+                    failed_step=failure.step,
+                    error_message=failure.message,
+                    failure_cause=failure.cause,
+                )
+
+        # --- Step 5: aguardar_saude (running + healthy, read-only) — Req. 5.1.
+        containers = [r.container_name for r in active.expected_targets()]
+        health = self._check_health(containers, on_log=on_log)
+        if not health.approved:
+            cause = self._health_cause(health)
+            self._mark_failed(active)
+            return _output(health=health, failed_step="aguardar_saude", error_message=cause)
+
+        # --- Step 6: build_online / runtime_isolated over the registered targets.
+        subphase_outcome = self._run_subphases(params, active, deps.gate, on_log=on_log)
+        if subphase_outcome.failed_step is not None:
+            # The fail-safe inside ``_run_subphases`` already closed every egress window, so no
+            # target is left with egress open (Req. 11.5).
+            self._mark_failed(active)
+            return _output(
+                health=health,
+                subphases=subphase_outcome.summary,
+                failed_step=subphase_outcome.failed_step,
+                error_message=subphase_outcome.error_message,
+            )
+        subphases = subphase_outcome.summary
+
+        # --- Step 7: bind_addresses — no abilities are loaded when a token is left (Req. 4.4).
+        on_log(
+            LogLine(
+                step="bind_addresses",
+                stream="info",
+                text="Binding the role tokens to the leased addresses",
+            )
+        )
+        bind_failure = active.bind_addresses()
+        if bind_failure is not None:
+            on_log(LogLine(step=bind_failure.step, stream="stderr", text=bind_failure.message))
+            self._mark_failed(active)
+            return _output(
+                health=health,
+                subphases=subphases,
+                failed_step=bind_failure.step,
+                error_message=bind_failure.message,
+            )
+
+        # --- Step 8: carregar_abilities (ordered Abilities + Adversary into Caldera).
         on_log(
             LogLine(
                 step="carregar_abilities",
@@ -1279,217 +1634,27 @@ class CurationEnvironmentProvisioner:
                     subphase="runtime_isolated",
                 )
             )
-            return _SubphaseOutcome.failure("carregar_abilities", cause, summary=summary)
-
-        return _SubphaseOutcome(
-            summary=summary,
-            loaded_abilities=True,
-            failed_step=None,
-            error_message=None,
-        )
-
-    @staticmethod
-    def _egress_cause(verdicts: list[EgressVerdict]) -> str:
-        """Derive the readable cause of an egress-verification failure (Req. 5.5, 8.1).
-
-        Identifies the hosts that still have egress (``egress_lost=False``) or whose
-        probe was inconclusive (``conclusive=False``, treated as egress present,
-        fail-closed). An empty list of verdicts fails closed with its own message.
-        """
-        if not verdicts:
-            return "no target host probed; the egress check fails fail-closed (empty list)"
-        offenders = [
-            f"{v.container} ({v.reason or ('egress present' if not v.egress_lost else 'inconclusive')})"
-            for v in verdicts
-            if not (v.egress_lost and v.conclusive)
-        ]
-        return "egress not proven lost: " + "; ".join(offenders)
-
-    def provision(
-        self,
-        params: EnvironmentParameters,
-        *,
-        on_log: Callable[[LogLine], None] = lambda _l: None,
-    ) -> ProvisionedEnvironment:
-        """Provision the curated environment as a streaming **pipeline of steps**.
-
-        In this curation iteration the environment is the
-        ``docker/docker-compose.yml`` lab (containers only, three internal
-        networks — Req. 3.2, 3.3). The provisioning becomes an **ordered and
-        observable** sequence of steps, each one emitting :class:`LogLine` through
-        ``on_log`` (Req. 2.2, 2.4) and, on failure, **returning early** with
-        ``failed_step`` + the cause — the environment phase does not complete and the execution phase is
-        blocked (Req. 7.1):
-
-        1. ``subir_conteineres`` — brings up the lab via
-           :meth:`_get_compose_executor` (``docker compose up -d --wait``,
-           streaming — Req. 3.1). ``code != 0`` ⇒ failure with the cause of the
-           last ``stderr`` line (Req. 3.5).
-        2. ``aguardar_saude`` — confirms that **all** target containers are
-           ``running`` (and ``healthy`` when there is a ``healthcheck``) by
-           read-only inspection
-           (:func:`~app.services.environment.health.inspect_health`, Req. 5.1).
-           Failed ⇒ failure identifying the unhealthy container and the reason.
-        3. ``carregar_abilities`` — reuses :meth:`_load_abilities` (Abilities
-           ordered by the attack flow's ``atomic_ordering`` + Adversary into Caldera —
-           Req. 4.1). ``False`` ⇒ failure (Caldera unavailable / missing artifact —
-           Req. 4.4).
-        4. ``verificar_isolamento`` — reuses :meth:`_check_isolation`
-           (:func:`inspect_isolation` read-only — Req. 5.3). Failed (or daemon
-           unavailable, fail-closed) ⇒ failure identifying the non-isolated
-           container and the reason (Req. 7.4).
-
-        When the four steps pass, it builds the complete typed output with the
-        isolation summary, the :class:`~app.services.environment.health.HealthSummary`,
-        ``loaded_abilities=True``, the target containers, the ``compose_file`` and
-        the origin ``curadoria_humana`` (Req. 5.5, 6.1);
-        :attr:`ProvisionedEnvironment.ready` becomes ``True``.
-
-        The health and isolation checks are **read-only** — neither one
-        starts/stops/modifies containers or networks (Req. 9.2); only the
-        ``subir_conteineres`` step creates resources. It accesses no public network
-        and invokes no AI on any path (Req. 1.5).
-
-        Args:
-            params: The operationalization phase output — target containers and platform.
-            on_log: Callback for each :class:`LogLine` emitted by the steps, in
-                order; *no-op* default for compatibility with the existing callers
-                (Req. 2.2).
-
-        Returns:
-            The :class:`ProvisionedEnvironment` — ready when the four steps pass,
-            or with ``failed_step``/``error_message`` of the step that failed.
-        """
-        containers = self._target_containers(params)
-
-        def _output(
-            *,
-            isolation: IsolationResult | None = None,
-            health: HealthSummary | None = None,
-            loaded_abilities: bool = False,
-            subphases: SubphaseSummary | None = None,
-            failed_step: str | None = None,
-            error_message: str | None = None,
-        ) -> ProvisionedEnvironment:
-            """Build the typed output, filling the summaries not yet computed.
-
-            The steps that have not run yet (because an earlier one failed) get
-            empty (not approved) summaries, so the screen always receives the
-            complete shape of the :class:`ProvisionedEnvironment`. The
-            ``subphases`` summary defaults to a not-approved
-            :class:`SubphaseSummary` for the early-return paths (so ``ready`` stays
-            ``False``), and is passed in satisfied only on full completion.
-            """
-            return ProvisionedEnvironment(
-                campaign_id=params.campaign_id,
-                platform=params.platform,
-                target_containers=containers,
-                compose_file=compose_path(),
-                isolation=(
-                    IsolationSummary.from_isolation_result(isolation)
-                    if isolation is not None
-                    else IsolationSummary()
-                ),
-                health=health if health is not None else HealthSummary(),
-                loaded_abilities=loaded_abilities,
-                subphases=subphases if subphases is not None else SubphaseSummary(),
-                origin=self.origin(),
-                failed_step=failed_step,
-                error_message=error_message,
+            self._mark_failed(active)
+            return _output(
+                health=health,
+                subphases=subphases,
+                failed_step="carregar_abilities",
+                error_message=cause,
             )
 
-        # --- Step 1: subir_conteineres (docker compose up -d --wait) — Req. 3.1.
-        up_result = self._get_compose_executor().up(compose_path(), on_log=on_log)
-        if up_result.code != 0:
-            # A build failure (step ``construir_imagens``) is its own step; the
-            # executor's last line already names the service that failed.
-            if up_result.lines and up_result.lines[-1].step == "construir_imagens":
-                return _output(
-                    failed_step="construir_imagens",
-                    error_message=up_result.lines[-1].text,
-                )
-            cause = self._up_cause(up_result)
-            return _output(failed_step="subir_conteineres", error_message=cause)
-
-        # --- Step 2: aguardar_saude (running + healthy, read-only) — Req. 5.1.
-        health = self._check_health(containers, on_log=on_log)
-        if not health.approved:
-            cause = self._health_cause(health)
-            return _output(health=health, failed_step="aguardar_saude", error_message=cause)
-
-        # --- Subphases build_online (Build online) / runtime_isolated (Runtime isolated) — Req. 1.1-1.5.
-        #
-        # Inserted BETWEEN ``aguardar_saude`` and the final ``verificar_isolamento``,
-        # with ``carregar_abilities`` MOVED into runtime_isolated (after ``setup_offline``) per
-        # the design state diagram. When the extended network/exec surface is not
-        # available (an earlier up/down-only fake executor and no subphase seam
-        # injected), the orchestration degrades to the inherited placeholder so the
-        # earlier environment-phase suites keep their behavior (see ``_subphases_supported``).
-        if self._subphases_supported():
-            subphase_outcome = self._run_subphases(params, on_log=on_log)
-            if subphase_outcome.failed_step is not None:
-                # Any subphase failure returns early with the step + cause; the
-                # fail-safe inside ``_run_subphases`` already closed every egress
-                # window so no target is left with egress open (Req. 8.3, 8.4).
-                return _output(
-                    health=health,
-                    loaded_abilities=subphase_outcome.loaded_abilities,
-                    subphases=subphase_outcome.summary,
-                    failed_step=subphase_outcome.failed_step,
-                    error_message=subphase_outcome.error_message,
-                )
-            loaded_abilities = subphase_outcome.loaded_abilities
-            subphases = subphase_outcome.summary
-        else:
-            # Inherited placeholder: no extended network/exec surface available, so
-            # there is no curated setup to run through this executor. Reproduce the
-            # inherited ``carregar_abilities`` step (with no subphase marker) and a
-            # satisfied subphase summary, keeping the earlier environment-phase behavior.
-            on_log(
-                LogLine(
-                    step="carregar_abilities",
-                    stream="info",
-                    text="Carregando as Abilities ordered e o Adversary no Caldera",
-                )
-            )
-            loaded_abilities = self._load_abilities(params)
-            if not loaded_abilities:
-                cause = (
-                    "failed to load the Abilities into Caldera "
-                    "(Caldera unavailable, API error or missing artifact)"
-                )
-                on_log(LogLine(step="carregar_abilities", stream="stderr", text=cause))
-                return _output(
-                    health=health,
-                    failed_step="carregar_abilities",
-                    error_message=cause,
-                )
-            on_log(
-                LogLine(
-                    step="carregar_abilities",
-                    stream="info",
-                    text="Abilities e Adversary carregados no Caldera",
-                )
-            )
-            subphases = SubphaseSummary(
-                build_online_ok=True,
-                egress_closed=True,
-                egress_lost_verified=True,
-                offline_applied=True,
-            )
-
-        # --- Final gate: verificar_isolamento (inspect_isolation, read-only) — Req. 4.
+        # --- Final gate: verificar_isolamento over the union of expected and discovered.
         on_log(
             LogLine(
                 step="verificar_isolamento",
                 stream="info",
-                text="Verifying the isolation of the target containers (read-only)",
+                text="Verifying the isolation of the target containers (live snapshot)",
             )
         )
-        isolation = self._check_isolation(containers)
+        isolation = self._check_isolation(active, deps.gate)
         if not isolation.passed:
             cause = self._isolation_cause(isolation)
             on_log(LogLine(step="verificar_isolamento", stream="stderr", text=cause))
+            self._mark_failed(active)
             return _output(
                 isolation=isolation,
                 health=health,
@@ -1505,8 +1670,9 @@ class CurationEnvironmentProvisioner:
                 text="Isolation approved for all target containers",
             )
         )
+        active.mark_isolated()
 
-        # --- Completion: every prerequisite and both subphases passed (Req. 4.5).
+        # --- Completion: every prerequisite passed and every target is isolated_verified.
         return _output(
             isolation=isolation,
             health=health,
@@ -1591,30 +1757,36 @@ class CurationEnvironmentProvisioner:
         parts = [f"{v.container} ({'; '.join(v.reasons) or 'not isolated'})" for v in non_isolated]
         return "non-isolated containers: " + "; ".join(parts)
 
-    def _check_isolation(self, containers: list[str]) -> IsolationResult:
-        """Verify the isolation (read-only) with full fail-closed (Req. 9.6, 14).
+    def _check_isolation(self, pipeline: TargetPipeline, gate: SafetyGate) -> IsolationResult:
+        """Isolation pre-flight through the gate, fail-closed (Req. 10.7, 10.11, 10.12).
 
-        Reuses :func:`inspect_isolation` (single source of the read-only
-        inspection). The function itself already fails an empty list
-        (``passed=False``); here, in addition, the **unavailable Docker daemon** is
-        caught: in production (``inspector is None``) :func:`inspect_isolation`
-        builds the real adapter, which raises ``RuntimeError`` when the daemon does
-        not respond — we treat that as a failure (fail-closed, Req. 9.7, 14.4)
-        instead of letting the exception bring down the provisioning.
+        Takes a fresh live snapshot and judges the union of the expected and the discovered
+        targets and networks. Any failure to read the expected state or the Engine is "not
+        isolated": a verdict is never invented from a static map.
         """
         try:
-            return inspect_isolation(containers, self._inspector)
-        except RuntimeError:
-            # Docker daemon unavailable: fail-closed. A failed verdict per target
-            # container, with the reason, keeps the environment phase incomplete.
+            snap = gate.snapshot(pipeline.run_id, SafetyDecisionPoint.ISOLATION_PREFLIGHT)
+            return gate.check_isolation(
+                snap,
+                pipeline.expected_targets(),
+                pipeline.network_leases,
+                pipeline.plan.networks,
+                pipeline.address_leases,
+            )
+        except Exception as exc:  # noqa: BLE001 -- an unreadable expected state is "not isolated"
             from app.services.containment import ContainerIsolationVerdict
 
-            reason = "Docker Engine API unavailable; isolation cannot be verified"
-            verdicts = tuple(
-                ContainerIsolationVerdict(container=c, isolated=False, reasons=(reason,))
-                for c in containers
+            return IsolationResult(
+                passed=False,
+                verdicts=(
+                    ContainerIsolationVerdict(
+                        container=f"run-{pipeline.run_id}",
+                        isolated=False,
+                        reasons=(f"cannot verify isolation: {type(exc).__name__}: {exc}",),
+                        unverifiable=True,
+                    ),
+                ),
             )
-            return IsolationResult(passed=False, verdicts=verdicts)
 
     def deprovision(
         self,
@@ -1638,7 +1810,7 @@ class CurationEnvironmentProvisioner:
         (Req. 2.2).
 
         Besides the ``compose down``, the teardown also **sweeps the ephemeral
-        egress network** (:data:`~app.services.environment.egress.EGRESS_NETWORK`)
+        egress network** (:func:`~app.services.environment.egress.egress_network_for`)
         that subphase build_online may have created and that could have survived an error
         (Req. 10.2) — covering what build_online/runtime_isolated created, not just the base lab. The
         sweep is best-effort: it never crashes the teardown, and a
@@ -1650,15 +1822,22 @@ class CurationEnvironmentProvisioner:
 
         It maps the teardown outcome to the typed :class:`DeprovisioningResult`:
 
-        - ``compose down`` succeeds **and** the egress network is gone ⇒
-          ``deprovisioned=True`` with no remaining resources — the environment was
-          removed successfully (Req. 8.1, 10.2).
-        - the ``compose down`` fails **or** the egress network could not be
-          removed ⇒ ``deprovisioned=False`` with the ``remaining_resources`` (the
-          campaign's ``target_containers`` when the ``down`` failed, and/or the
-          ephemeral egress network name when its removal failed) and a readable
-          ``message`` derived from the last error lines, for the report to
-          identify to the Researcher what stayed up (Req. 8.4, 10.3).
+        Teardown order (Decision E, Req. 14.1-14.8), all of it found by Docker label:
+
+        1. remove the target containers of the Run, then its ``sticks.managed`` and
+           ``sticks.run_id`` volumes (never a protected one);
+        2. release the address leases of the containers confirmed removed;
+        3. for every Target_Network of the Run (variable count): detach Kali, remove the
+           network, release its Network_Lease once confirmed removed;
+        4. remove the per-Run Egress_Network, then ``compose down`` for the attackers.
+
+        Images are never removed. An unreadable Docker Engine confirms nothing, so no lease
+        is released and the resources are reported as remaining.
+
+        - everything removed ⇒ ``deprovisioned=True`` with no remaining resources.
+        - anything left (a container, volume, network, the egress network or the attackers)
+          ⇒ ``deprovisioned=False`` with the ``remaining_resources`` and a readable
+          ``message``, so the report tells the Researcher what stayed up.
 
         Args:
             environment: The environment phase output whose environment must be
@@ -1674,26 +1853,36 @@ class CurationEnvironmentProvisioner:
         """
         compose_file = environment.compose_file or compose_path()
         executor = self._get_compose_executor()
-        result = executor.down(compose_file, on_log=on_log)
 
-        # Sweep the ephemeral egress network (``EGRESS_NETWORK``) that subphase
-        # build_online may have created and that could have survived an error (Req. 10.2).
-        # It is best-effort: it must never crash the teardown, and a
-        # "network not found" (already gone) is SUCCESS, not a residue. Legacy
-        # executors (``up``/``down``-only fakes injected by the earlier environment-phase
-        # suites) predate this operation — the ``hasattr`` guard skips the sweep
-        # gracefully for them, so their behavior is unchanged.
-        egress_failed = False
-        egress_cause = ""
-        if hasattr(executor, "remove_network"):
-            egress_result = executor.remove_network(EGRESS_NETWORK, on_log=on_log)
+        # 1) Run-scoped resources, found by label: target containers, Run_Volumes, address
+        #    leases, then every Target_Network with its Network_Lease (Req. 14.1-14.6).
+        remaining: list[str] = []
+        causes: list[str] = []
+        if environment.run_id is not None:
+            teardown_failure = self._teardown_run_resources(environment, on_log=on_log)
+            remaining.extend(teardown_failure[0])
+            causes.extend(teardown_failure[1])
+
+        # 2) The per-Run Egress_Network, then ``compose down`` for the attackers. Images stay.
+        # The egress sweep is best-effort and a "network not found" is SUCCESS. Legacy
+        # executors (``up``/``down``-only fakes) predate ``remove_network``; the ``hasattr``
+        # guard skips the sweep for them.
+        egress_name = (
+            egress_network_for(environment.run_id) if environment.run_id is not None else None
+        )
+        if egress_name is not None and hasattr(executor, "remove_network"):
+            egress_result = executor.remove_network(egress_name, on_log=on_log)
             if egress_result.code != 0 and not self._network_already_gone(egress_result):
-                egress_failed = True
-                egress_cause = self._egress_removal_cause(egress_result)
+                remaining.append(egress_name)
+                causes.append(self._egress_removal_cause(egress_result, egress_name))
 
-        down_failed = result.code != 0
+        result = executor.down(compose_file, on_log=on_log)
+        if result.code != 0:
+            # The attackers are what ``compose down`` removes; the targets were handled above.
+            remaining.extend(host.container for host in FIXED_ATTACKERS)
+            causes.append(self._down_cause(result))
 
-        if not down_failed and not egress_failed:
+        if not remaining:
             return DeprovisioningResult(
                 deprovisioned=True,
                 remaining_resources=[],
@@ -1701,26 +1890,45 @@ class CurationEnvironmentProvisioner:
                 message="Environment deprovisioned: lab containers removed.",
             )
 
-        # A teardown failure (``compose down`` failed OR the egress network could
-        # not be removed) reports the resources that remained provisioned for the
-        # Researcher (Req. 10.3): the campaign's target containers (when the
-        # ``down`` failed) and/or the ephemeral egress network (when its removal
-        # failed). The origin stays coherent (``curadoria_humana`` — Req. 10.1).
-        remaining: list[str] = []
-        causes: list[str] = []
-        if down_failed:
-            remaining.extend(environment.target_containers)
-            causes.append(self._down_cause(result))
-        if egress_failed:
-            remaining.append(EGRESS_NETWORK)
-            causes.append(egress_cause)
-
+        # Everything that failed to go away is reported to the Researcher (Req. 14.8). The
+        # origin stays coherent (``curadoria_humana`` — Req. 10.1).
         return DeprovisioningResult(
             deprovisioned=False,
             remaining_resources=remaining,
             origin=self.origin(),
             message="; ".join(c for c in causes if c),
         )
+
+    def _build_lab_teardown(self) -> LabTeardown:
+        """Build the Run-scoped teardown over the injected seams. Raises ``DockerUnavailable``."""
+        engine = self._engine_query or DockerSdkEngineQuery.from_env()
+        return LabTeardown(
+            engine=engine,
+            runtime=self._target_runtime or DockerCliTargetRuntime(),
+            networks=self._network_manager or DockerCliLabNetworkManager(engine),
+            address_allocator=self._address_allocator or AddressAllocator(self._open_session),
+            network_allocator=self._network_allocator
+            or NetworkAllocator(self._open_session, engine),
+            target_store=RunTargetStore(self._open_session),
+            target_writer=RunTargetWriter(self._open_session),
+        )
+
+    def _teardown_run_resources(
+        self, environment: ProvisionedEnvironment, *, on_log: Callable[[LogLine], None]
+    ) -> tuple[list[str], list[str]]:
+        """Remove the labeled targets, volumes and target networks; return ``(remaining, causes)``.
+
+        An unreadable Docker Engine confirms nothing: the registered target containers are
+        reported as remaining and no lease is released (Req. 14.8).
+        """
+        run_id = environment.run_id
+        assert run_id is not None  # noqa: S101 -- checked by the caller
+        try:
+            report = self._build_lab_teardown().teardown_run(run_id, on_log=on_log)
+        except DockerUnavailable as exc:
+            names = list(environment.target_containers) or [f"resources of run {run_id}"]
+            return names, [f"cannot remove the lab resources: docker engine unreachable ({exc})"]
+        return report.remaining, report.causes
 
     @staticmethod
     def _network_already_gone(result: CommandResult) -> bool:
@@ -1739,7 +1947,7 @@ class CurationEnvironmentProvisioner:
         return False
 
     @staticmethod
-    def _egress_removal_cause(result: CommandResult) -> str:
+    def _egress_removal_cause(result: CommandResult, network: str) -> str:
         """Derive the readable cause of a failed egress-network removal (Req. 10.3).
 
         Mirrors :meth:`_down_cause`: it uses the last ``stderr`` line emitted by
@@ -1753,9 +1961,7 @@ class CurationEnvironmentProvisioner:
         else:
             output = [line.text for line in result.lines if line.stream in ("stdout", "stderr")]
             last = output[-1] if output else ""
-        prefix = (
-            f"failed to remove the ephemeral egress network {EGRESS_NETWORK!r} (code {result.code})"
-        )
+        prefix = f"failed to remove the ephemeral egress network {network!r} (code {result.code})"
         return f"{prefix}: {last}" if last else prefix
 
     @staticmethod
@@ -1777,44 +1983,50 @@ class CurationEnvironmentProvisioner:
         return f"{prefix}: {last}" if last else prefix
 
     def prepare(self, campaign: str) -> ProvisioningResult:
-        """Verify the contained environment's isolation and expose its topology (read-only).
+        """Verify the isolation of the campaign's latest Run and expose its topology (read-only).
 
-        Builds the static topology (hosts/networks/Mermaid) and verifies the
-        isolation of the target containers (the same ones the Execution will
-        attack) via :func:`inspect_isolation` with the injected inspector. **It
-        creates/starts nothing.** The environment is declared ``ready`` iff
-        ``isolated`` — curation does not provision, so it can only approve an
-        already-isolated environment (Req. 5.4, 5.6); if it is not isolated,
-        ``isolated=False`` and the topology is still returned with the verdicts
-        (the screen shows the reason and the environment phase is blocked).
+        The topology and the verdict come from :class:`TopologyService`: the Run_Targets and
+        the Network_Leases of the latest Run of the campaign, judged by the
+        :class:`SafetyGate` on a **fresh live snapshot** (the union of the expected and the
+        discovered targets and networks). **It creates and starts nothing.** The environment
+        is ``ready`` iff ``isolated``.
 
-        It accesses no network and invokes no AI on any path (Req. 5.5, 5.7).
+        Fail-closed: a campaign with no Run with targets has nothing to verify, so it is not
+        ready. When the Docker Engine cannot be read, the planned hosts are shown with the
+        verification ``unverifiable`` and the result is not isolated. No path invents an
+        "isolated" verdict from a static map.
+
+        It invokes no AI on any path (Req. 5.5, 5.7).
         """
-        hosts = build_hosts()
-        networks = build_networks()
-
-        # Verify isolation of the TARGET containers only (the victim hosts the
-        # campaign attacks), NOT the attacker/C2 hosts. The Caldera C2 legitimately
-        # joins a non-internal management network so the operator can reach its UI;
-        # including it here would be a false negative. This mirrors exactly what the
-        # Execution gate (OperationRunner) verifies, so the environment and execution phases agree.
-        containers = target_container_names()
-        isolation = inspect_isolation(containers, self._inspector)
-
-        topology = TopologyResponse(
-            campaign_id=campaign,
-            name=self._campaign_name(campaign),
-            isolated=isolation.passed,
-            hosts=hosts,
-            networks=networks,
-            mermaid=build_mermaid(hosts, networks),
-            compose_file=compose_path(),
+        service = TopologyService(
+            session_factory=self._open_session,
+            engine=self._engine_query,
+            gate=self._safety_gate,
         )
+        result = service.resolve(campaign, self._campaign_name(campaign))
+        topology = result.topology
+        isolation = result.isolation
+        if isolation is None:
+            # Nothing registered for the campaign: there is no environment to approve.
+            from app.services.containment import ContainerIsolationVerdict
+
+            isolation = IsolationResult(
+                passed=False,
+                verdicts=(
+                    ContainerIsolationVerdict(
+                        container=f"campaign-{campaign}",
+                        isolated=False,
+                        reasons=("no run with targets: nothing to verify (fail-closed)",),
+                    ),
+                ),
+            )
+        # ``isolated`` of the topology is already false unless verified live and passed.
+        isolated = topology.isolated and isolation.passed
 
         return ProvisioningResult(
             campaign_id=campaign,
-            ready=isolation.passed,
-            isolated=isolation.passed,
+            ready=isolated,
+            isolated=isolated,
             isolation=isolation,
             topology=topology,
         )
@@ -1835,4 +2047,7 @@ __all__ = [
     # seam + compat. result (environment phase) + curation
     "ProvisioningResult",
     "SubphaseSummary",
+    # dynamic targets
+    "TargetProvisioningContext",
+    "TargetView",
 ]

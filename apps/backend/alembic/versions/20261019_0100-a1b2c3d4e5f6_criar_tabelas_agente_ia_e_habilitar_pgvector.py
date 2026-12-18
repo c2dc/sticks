@@ -131,7 +131,7 @@ _OUTCOME_VALUES: tuple[str, ...] = (
 _RATIONALE_MAX_LENGTH = 10_000
 
 # Default pgvector embedding width (``AI_EMBEDDING_DIM``), matching the ORM
-# default in ``app/models/domain.py`` / ``SepinfSettings``.
+# default in ``app/models/domain.py`` / ``LlmServerSettings``.
 _DEFAULT_EMBEDDING_DIM = 1024
 
 # Name of the cosine-similarity index on ``experience_memory.embedding``.

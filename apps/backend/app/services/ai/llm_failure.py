@@ -8,7 +8,7 @@ from __future__ import annotations
 import httpx
 import openai
 
-from app.services.ai.llm import SepinfConfigError
+from app.services.ai.llm import LlmServerConfigError
 
 __all__ = ["classify_llm_failure"]
 
@@ -41,7 +41,7 @@ def classify_llm_failure(exc: BaseException) -> str:
         return "llm_timeout"
     if any(isinstance(e, openai.APIConnectionError | httpx.ConnectError) for e in chain):
         return "llm_unreachable"
-    if any(isinstance(e, SepinfConfigError) for e in chain):
+    if any(isinstance(e, LlmServerConfigError) for e in chain):
         return "llm_not_configured"
     if any(isinstance(e, openai.APIStatusError) for e in chain):
         return "llm_error"

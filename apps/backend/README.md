@@ -29,27 +29,29 @@ infrastructure (including Postgres) runs via Docker; the backend and frontend
 run natively on the host with hot-reload, pointing at the containerized Postgres.
 
 ```bash
-# 1. start the infrastructure (includes Postgres published on 127.0.0.1:5432)
-cd ops/docker && docker compose up -d
+# 1. once: copy the settings template (Windows: copy .env.example .env)
+cp .env.example .env
 
-# 2. setup (installation): prepare the native environment once (backend venv + node_modules)
-#    from the repository root
-npm run setup
+# 2. once: prepare the native environment (backend venv via `uv sync --all-extras`
+#    + node_modules). From the repository root; needs uv (https://docs.astral.sh/uv/).
+#    `pnpm bootstrap`: bare `pnpm setup` is a pnpm built-in.
+pnpm bootstrap
 
-# 3. run frontend + backend natively with hot-reload, against the containerized
-#    Postgres (applies the Alembic migrations before serving)
-npm run dev
+# 3. run everything: `pnpm dev` starts the Postgres container itself
+#    (docker compose up -d --wait postgres), applies the Alembic migrations, then runs
+#    frontend + backend natively with hot-reload. `pnpm db:up` starts only the database.
+pnpm dev
 ```
 
-- UI: http://localhost:8080
-- API: http://localhost:9080 — health check: `GET /health` → `{"status": "ok"}`
+- UI: http://localhost:8000
+- API: http://localhost:8010 — health check: `GET /health` → `{"status": "ok"}`
 
-The default database (`PIPELINE_UI_DATABASE_URL`) already points at the
-containerized Postgres on `localhost:5432`. The compose `backend` service
+The default database (`STICKS_DATABASE_URL`) already points at the
+containerized Postgres published on `localhost:9090` (see `ops/docker/docker-compose.yml`). The compose `backend` service
 (`containers` profile, opt-in) overrides the host to `postgres:5432` and the
 Caldera URL to `http://caldera-c2:8888` (it joins `caldera-mgmt-network`).
-Caldera is reached through `PIPELINE_UI_CALDERA_URL` (default `http://localhost:8888`)
-and `PIPELINE_UI_CALDERA_KEY` (default `ADMIN123`, sent as the `KEY` header).
+Caldera is reached through `STICKS_CALDERA_URL` (default `http://localhost:8888`)
+and `STICKS_CALDERA_KEY` (default `ADMIN123`, sent as the `KEY` header).
 
 ### STIX packages (database only)
 
@@ -163,7 +165,7 @@ Cross-campaign references are valid: an ability of `costaricto` may point to
   start (and completes it if rows are missing). The source order is
   `stix_packages → curated_seed → atomic → docker_catalog → attack_flow`.
 - Manual: `python -m app.seeds.curated` (from `apps/backend`, venv active; uses
-  `PIPELINE_UI_DATABASE_URL`). It prints a JSON summary and never the database URL.
+  `STICKS_DATABASE_URL`). It prints a JSON summary and never the database URL.
 - Rows whose `translation_source` is not `human_curation` (edited or AI-generated)
   and flows of other origins are never overwritten.
 - Regenerate the seed (read-only on the database) from a database that holds the
@@ -189,7 +191,7 @@ pytest
 
 The suite uses only fakes and ephemeral SQLite databases; it never touches
 Caldera, the Docker attack network, the LLM or the real database. `tests/conftest.py`
-hides inherited `PIPELINE_UI_*` / `OLLAMA_*` variables and disables ingestion on start.
+hides inherited `STICKS_*` / `OLLAMA_*` variables and disables ingestion on start.
 
 | Test | Guards |
 |---|---|

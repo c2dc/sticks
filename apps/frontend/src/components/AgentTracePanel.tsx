@@ -2,6 +2,7 @@ import type { ReactNode } from "react"
 import { useTranslation } from "react-i18next"
 
 import type { AiPhaseOutput } from "@/lib/ai"
+import { PROVISIONING_STEPS } from "@/lib/provisioningSteps"
 
 /**
  * AgentTracePanel — the three-part Input → Processing → Output view of a single
@@ -192,7 +193,28 @@ function EnvironmentStepDetails({ processing }: { processing: Record<string, unk
       {decided ? <AgentDecidedBlock decided={decided} /> : null}
       {gates ? <GateVerdictsBlock gates={gates} /> : null}
       {subphases ? <SubPhasesBlock subphases={subphases} /> : null}
+      <ProvisioningStepsBlock />
     </div>
+  )
+}
+
+/** The ordered provisioning steps of the environment phase, dynamic target steps included. */
+function ProvisioningStepsBlock() {
+  const { t } = useTranslation("pipeline")
+  return (
+    <EnvBlock
+      section="environment-steps"
+      title={t("aiRun.environment.steps.title")}
+      description={t("aiRun.environment.steps.description")}
+    >
+      <ol className="list-decimal pl-5 text-xs text-muted-foreground">
+        {PROVISIONING_STEPS.map(({ step, key }) => (
+          <li key={step} data-step={step}>
+            {t(`aiRun.environment.steps.items.${key}`)}
+          </li>
+        ))}
+      </ol>
+    </EnvBlock>
   )
 }
 

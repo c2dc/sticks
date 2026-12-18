@@ -42,40 +42,25 @@ INTERNAL_NETWORK_SUBNETS: dict[str, str] = {
     "nginx-db-network": "192.168.30.0/24",
 }
 
-# Static IPv4 -> container-name map from the docker-compose lab layout. Each of
-# the three internal networks assigns two fixed addresses (``.10`` and ``.20``),
-# and containers that bridge two networks appear under both of their addresses
-# (kali is 192.168.10.20 and 192.168.20.20; nginx is 192.168.20.30 and 192.168.30.30).
-# Task 4.6 (command/destination preview) uses this to resolve an internal
-# destination IP to the concrete target container for the confirmation modal.
-# This is an IP->name lookup, NOT a second subnet source of truth: it complements
-# INTERNAL_SUBNET_CIDRS / INTERNAL_NETWORK_SUBNETS rather than duplicating them.
-STATIC_IP_CONTAINERS: dict[str, str] = {
-    # caldera-kali-network (192.168.10.0/24)
-    "192.168.10.10": "caldera",
-    "192.168.10.20": "kali",
-    # kali-nginx-network (192.168.20.0/24)
-    "192.168.20.20": "kali",
-    "192.168.20.30": "nginx",
-    # nginx-db-network (192.168.30.0/24)
-    "192.168.30.30": "nginx",
-    "192.168.30.40": "db",
-}
-
 
 def container_for_ip(address: str) -> str | None:
-    """Resolve a static lab IPv4 literal to its container name, if known.
+    """Resolve a Fixed_Attacker IPv4 literal to its short name, if known.
+
+    Only the attackers have a fixed address. Target addresses are leased per Run,
+    so they are resolved from the Run's live snapshot through an ``AddressResolver``
+    (see :mod:`app.services.containment.preview`), never from a constant.
 
     Args:
-        address: An IPv4 literal (e.g. ``"192.168.20.30"``).
+        address: An IPv4 literal (e.g. ``"192.168.10.20"``).
 
     Returns:
-        The container name from :data:`STATIC_IP_CONTAINERS` when ``address`` is
-        one of the fixed lab addresses; ``None`` for any other (including
-        internal-subnet IPs without a static assignment, or external IPs).
-        No DNS is performed.
+        ``"caldera"`` or ``"kali"`` when ``address`` is an attacker address, ``None``
+        for any other. No DNS is performed.
     """
-    return STATIC_IP_CONTAINERS.get(address)
+    # Lazy import: the environment package imports this module.
+    from app.services.environment.lab_topology import ATTACKER_STATIC_IPS
+
+    return ATTACKER_STATIC_IPS.get(address)
 
 
 # Pre-parsed network objects for fast, allocation-free membership tests. These

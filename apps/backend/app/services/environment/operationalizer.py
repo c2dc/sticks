@@ -156,7 +156,86 @@ _SERVICE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 
-def _infer_services(commands: list[str], technique: str | None) -> list[RequiredService]:
+def _software_version_text(software: dict) -> str | None:
+    """Readable version of an intel software entry: exact version, else the range."""
+    exact = software.get("exact_version")
+    if exact:
+        return str(exact)
+    version_range = software.get("version_range")
+    if isinstance(version_range, dict):
+        lower, upper = version_range.get("lower"), version_range.get("upper")
+        if lower and upper:
+            return f"{lower} - {upper}"
+        if lower or upper:
+            return str(lower or upper)
+    return None
+
+
+def _intel_software(intel: dict | None) -> list[dict]:
+    """Valid software entries (with an ``identity``) of an intel finding dump."""
+    if not isinstance(intel, dict):
+        return []
+    entries = intel.get("software")
+    if not isinstance(entries, list):
+        return []
+    return [e for e in entries if isinstance(e, dict) and str(e.get("identity") or "").strip()]
+
+
+def render_intel_facts(intel: dict | None) -> str:
+    """Text block naming the identified software, for the command-drafting prompt.
+
+    Returns an empty string when there is no usable intel, so callers behave
+    exactly as before.
+    """
+    lines: list[str] = []
+    for software in _intel_software(intel):
+        line = f"- {str(software['identity']).strip()}"
+        version = _software_version_text(software)
+        if version:
+            line += f" version {version}"
+        cves = [str(c) for c in software.get("cve_ids") or [] if c]
+        if cves:
+            line += f" ({', '.join(cves)})"
+        lines.append(line)
+    if not lines:
+        return ""
+    return (
+        "Identified software the campaign targets (use these real names and versions "
+        "in the commands when relevant):\n" + "\n".join(lines)
+    )
+
+
+def _apply_intel(
+    services: list[RequiredService], text: str, intel: dict | None
+) -> list[RequiredService]:
+    """Fill identity/version/CVEs on services that map to identified software.
+
+    A service maps to a software when the software identity appears (whole word,
+    case-insensitive) in the commands text or in the service description.
+    """
+    entries = _intel_software(intel)
+    if not entries:
+        return services
+    result: list[RequiredService] = []
+    for service in services:
+        update: dict = {}
+        for software in entries:
+            identity = str(software["identity"]).strip()
+            pattern = re.compile(rf"(?<!\w){re.escape(identity)}(?!\w)", re.IGNORECASE)
+            if pattern.search(text) or pattern.search(service.description):
+                update = {
+                    "software_identity": identity,
+                    "software_version": _software_version_text(software),
+                    "cve_ids": [str(c) for c in software.get("cve_ids") or [] if c],
+                }
+                break
+        result.append(service.model_copy(update=update) if update else service)
+    return result
+
+
+def _infer_services(
+    commands: list[str], technique: str | None, intel: dict | None = None
+) -> list[RequiredService]:
     """Infer services/vulnerabilities to provision from ``commands``.
 
     Pure and deterministic: matches each pattern of :data:`_SERVICE_PATTERNS`
@@ -164,6 +243,10 @@ def _infer_services(commands: list[str], technique: str | None) -> list[Required
     setup commands of a technique) and returns one :class:`RequiredService` per
     unique matched pattern, stamping ``origin_technique`` with the technique's
     ``technique_id`` when available (Req. 8.3). It accesses neither network nor AI.
+
+    When ``intel`` (an ``IntelFinding`` dump) is given, services that map to an
+    identified software also carry its identity, version and CVE ids (Req. 3.2).
+    Without intel the result is exactly the same as before.
     """
     if not commands:
         return []
@@ -176,7 +259,7 @@ def _infer_services(commands: list[str], technique: str | None) -> list[Required
         if pattern.search(text):
             services.append(RequiredService(description=description, origin_technique=technique))
             seen.add(description)
-    return services
+    return _apply_intel(services, text, intel)
 
 
 __all__ = [

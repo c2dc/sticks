@@ -16,6 +16,8 @@ interface LlmStatusContextValue {
   /** Null until the profiles query settles. */
   selectedId: string | null
   localDiscovery: "ok" | "ollama_down" | null
+  /** Whether the gateway's sibling work models (besides the configured one) could be listed. */
+  workDiscovery: "ok" | "work_server_unreachable" | null
   preflight: PreflightResult | null
   /** True when the Preflight query itself failed (distinct from a `blocked` result). */
   preflightError: boolean
@@ -102,6 +104,7 @@ export function LlmStatusProvider({ children }: { children: React.ReactNode }) {
     profiles: profilesData.data?.profiles ?? [],
     selectedId,
     localDiscovery: profilesData.data?.local_discovery ?? null,
+    workDiscovery: profilesData.data?.work_discovery ?? null,
     preflight: preflightData.data,
     preflightError: Boolean(profilesData.error ?? preflightData.error),
     state,

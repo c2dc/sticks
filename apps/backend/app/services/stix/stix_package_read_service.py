@@ -41,9 +41,11 @@ from app.models.domain import (
     StixActor,
     StixActorCampaign,
     StixCampaign,
+    StixCampaignSoftware,
     StixCampaignTechnique,
     StixPackage,
     StixTypeCount,
+    StixVulnerability,
 )
 
 
@@ -332,6 +334,33 @@ class StixPackageReadService:
             .all()
         )
         return list(rows)
+
+    def list_versions_missing_derived_content(self) -> list[str]:
+        """Persisted versions that have campaigns but no derived software or vulnerabilities.
+
+        Such a package was ingested before ``stix_campaign_software`` /
+        ``stix_vulnerability`` existed (or derived nothing). One query with
+        ``EXISTS`` subqueries; it never reads the bundle.
+        """
+        has_campaign = select(StixCampaign.id).where(StixCampaign.package_id == StixPackage.id)
+        has_software = (
+            select(StixCampaignSoftware.id)
+            .join(StixCampaign, StixCampaign.id == StixCampaignSoftware.campaign_id)
+            .where(StixCampaign.package_id == StixPackage.id)
+        )
+        has_vulnerability = select(StixVulnerability.id).where(
+            StixVulnerability.package_id == StixPackage.id
+        )
+        statement = (
+            select(StixPackage.version)
+            .where(
+                has_campaign.exists(),
+                ~has_software.exists(),
+                ~has_vulnerability.exists(),
+            )
+            .order_by(StixPackage.version.desc())
+        )
+        return list(self._session.execute(statement).scalars().all())
 
     def package_overview(self, version: str) -> StixPackageOverview:
         """Assemble the package overview from the database only (Req. 3.1-3.4).

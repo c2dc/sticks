@@ -199,6 +199,8 @@ class AgentPhase(enum.StrEnum):
     _Requirements: 1.1, 1.2, 1.6, 2.1_
     """
 
+    # First member so PHASE_ORDER starts with it: intel runs before operationalization.
+    INTEL = "intel"
     OPERATIONALIZATION = "operationalization"
     FLOW = "flow"
     ENVIRONMENT = "environment"
@@ -207,7 +209,7 @@ class AgentPhase(enum.StrEnum):
 
 
 # The Phase_Order: the single, ordered list the backend agentic loop walks,
-# ``operationalization → flow → environment → execution → evaluation`` (design
+# ``intel → operationalization → flow → environment → execution → evaluation`` (design
 # §Phase_Order; Req. 1.1, 2.1). ``input`` is intentionally absent — it is the
 # user Input_Phase, not an agent phase. Derived from the enum members so the
 # list and the enum value set can never drift (``execution`` follows

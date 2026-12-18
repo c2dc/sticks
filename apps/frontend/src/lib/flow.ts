@@ -1,11 +1,12 @@
 /**
  * In-memory view state machine for the guided STICKS flow.
  *
- * The flow is intentionally minimal: the Landing screen and the
- * `ExecutionWizard`. Clicking "Start" on the Landing goes straight into the
- * wizard at the input phase — base selection and campaign selection
- * happen INSIDE the wizard, one screen per phase, so there are no standalone
- * base/dashboard/selection screens before it anymore.
+ * The flow is intentionally minimal: the Landing screen, the `ExecutionWizard`
+ * and the data analysis area. The Landing offers two cards. "Start campaign"
+ * (`START`) goes straight into the wizard at the input phase — base selection
+ * and campaign selection happen INSIDE the wizard, one screen per phase.
+ * "Data analysis" (`ANALYZE`) opens the analysis area (package overview,
+ * analytics and emulability intelligence per STIX version).
  *
  * The reducer is pure and deterministic — exported on its own so the navigation
  * invariants can be checked by property tests without mounting the DOM.
@@ -16,17 +17,19 @@
  * not here, so this machine carries no campaign state.
  *
  * State diagram:
- *   landing  --START-->  wizard
- *   wizard   --BACK-->   landing
- *   landing  --BACK-->   landing   (no-op, floor)
+ *   landing  --START-->    wizard
+ *   landing  --ANALYZE-->  analysis
+ *   wizard   --BACK-->     landing
+ *   analysis --BACK-->     landing
+ *   landing  --BACK-->     landing   (no-op, floor)
  *
  * Any event that is not valid for the current view is a no-op: the reducer
  * returns the same state object unchanged.
  */
 import { useReducer } from "react"
 
-/** The two screens of the flow. */
-export type View = "landing" | "wizard"
+/** The screens of the flow. */
+export type View = "landing" | "wizard" | "analysis"
 
 /** Navigation state. The wizard owns base/campaign selection internally. */
 export interface FlowState {
@@ -34,7 +37,7 @@ export interface FlowState {
 }
 
 /** All events the flow accepts. */
-export type FlowEvent = { type: "START" } | { type: "BACK" }
+export type FlowEvent = { type: "START" } | { type: "ANALYZE" } | { type: "BACK" }
 
 /** Initial state: the Landing screen. */
 export const initialState: FlowState = { view: "landing" }
@@ -42,17 +45,23 @@ export const initialState: FlowState = { view: "landing" }
 /**
  * Pure, deterministic reducer implementing exactly the state diagram above.
  *
- * `START` enters the wizard from the Landing; `BACK` returns to the Landing from
- * the wizard and is a no-op on the Landing (the floor). Events not valid for the
- * current view are no-ops (the same state object is returned).
+ * `START` enters the wizard from the Landing; `ANALYZE` opens the data analysis
+ * area from the Landing; `BACK` returns to the Landing from the wizard or the
+ * analysis area and is a no-op on the Landing (the floor). Events not valid for
+ * the current view are no-ops (the same state object is returned).
  */
 export function flowReducer(state: FlowState, event: FlowEvent): FlowState {
   switch (event.type) {
     case "START":
       return state.view === "landing" ? { view: "wizard" } : state
 
+    case "ANALYZE":
+      return state.view === "landing" ? { view: "analysis" } : state
+
     case "BACK":
-      return state.view === "wizard" ? { view: "landing" } : state
+      return state.view === "wizard" || state.view === "analysis"
+        ? { view: "landing" }
+        : state
 
     default:
       return state

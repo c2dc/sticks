@@ -40,6 +40,9 @@ class OperationalizationExecutorView(BaseModel):
     # Id of the ``technique_commands`` row of the template this command came
     # from; ``None`` when unknown (additive, Req. 12.10).
     command_ref: int | None = None
+    # Where the command came from: ``atomic_red_team`` | ``threat_intel`` |
+    # ``agent_generated``; ``None`` when unknown (additive, optional).
+    source: str | None = None
     # Original Command_Template (with placeholders) and the per-parameter
     # value/origin annotation (additive, Req. 20.2, 20.3).
     template: str | None = None
@@ -56,6 +59,7 @@ class OperationalizationAbilityView(BaseModel):
     """
 
     ability_id: str
+    node_id: str | None = None
     name: str | None = None
     technique_id: str | None = None
     technique_name: str | None = None

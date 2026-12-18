@@ -1,0 +1,9 @@
+{
+  "depth": {
+    "web": 0,
+    "ssh": 0,
+    "host": 0,
+    "db": 1
+  },
+  "segmentation_tactics": ["lateral-movement", "exfiltration"]
+}

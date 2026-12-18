@@ -17,7 +17,8 @@
     "recheck": "Check again",
     "rechecking": "Checking…",
     "loadError": "Could not load the models.",
-    "ollamaDown": "Local models are not listed because Ollama did not respond."
+    "ollamaDown": "Local models are not listed because Ollama did not respond.",
+    "workServerUnreachable": "Only the configured model is listed because the remote server did not respond to the model listing."
   },
   "profile": {
     "kind": {

@@ -1,23 +1,18 @@
 """Read-only lab network topology for the environment phase "environment provisioning" view.
 
-The researcher wants to SEE, before any emulation, the contained lab network a
-campaign will be run against: which hosts are attackers, which are targets,
-their fixed IPs, and the internal-only subnets that connect them. This endpoint
-builds that picture purely from the containment source of truth
-(``app.services.containment.subnets``) — the same static IP/subnet map the
-security pre-flight uses — plus the lab compose file for display. It performs NO
-Docker calls and NO network access, so it is safe and side-effect free.
+The researcher wants to SEE the lab of a campaign: the fixed attackers, the targets of
+the latest Run and the networks that connect them (the attacker plane plus the planner's
+per-Run Target_Networks). The hosts and networks come from
+:class:`~app.services.environment.topology_service.TopologyService`, which reads the stored
+Run (``run_targets``, network and address leases) and a fresh live Docker snapshot. It only
+reads: it never creates or changes anything. ``isolated`` is true only when the
+verification is ``verified``.
 
-It also renders a Mermaid ``flowchart`` string so the frontend can draw the
-topology diagram without hand-maintaining it: attacker nodes, target nodes and
-the internal networks as subgraphs, with each host labelled by its fixed IP.
+It also renders a Mermaid ``flowchart`` string so the frontend can draw the topology
+diagram without hand-maintaining it.
 
-The pure topology-building logic (the static lab map, the typed models and the
-``build_hosts``/``build_networks``/``build_mermaid`` builders) lives in
-:mod:`app.services.environment.topology_builder` so the environment phase Provisioning
-service (:class:`~app.services.environment.CurationEnvironmentProvisioner`) can
-reuse it without duplicating the lab map. This module imports those builders and
-keeps the ``GET /api/campaigns/{campaign}/topology`` contract identical.
+The pure builders and the typed models live in
+:mod:`app.services.environment.topology_builder`.
 
 Database-only campaign resolution (Req. 1.1, 3.5, 4.1)
 ------------------------------------------------------
@@ -25,15 +20,11 @@ The campaign's attack flow and Abilities — the content that confirms a campaig
 and names it — are resolved **from the database** (the ``attack_flows`` table via
 the DB reader and the ``Ability``/``campaigns`` rows keyed by
 ``campaign_id``). The runtime never reads data files from disk (Req. 4.1, 4.2),
-and a campaign with no persisted attack flow/Abilities is a 404. The static lab topology
-itself is independent of a campaign's abilities/attack flow, so the source change affects
-only *how the campaign is resolved*, never the rendered topology for an
-equivalent campaign.
+and a campaign with no persisted attack flow/Abilities is a 404.
 
-_Security note:_ this is presentation only. It never starts anything and never
-leaves the host; it just describes the already-contained environment.
+_Security note:_ this is presentation only. It never starts or changes anything.
 
-_Requirements: 3.5_
+_Requirements: 3.5, 12.1, 12.2, 12.3, 12.4, 12.5, 12.6_
 """
 
 from __future__ import annotations
@@ -54,13 +45,16 @@ from app.services.environment.topology_builder import (
     HostView,
     NetworkView,
     TopologyResponse,
-    build_hosts,
-    build_mermaid,
-    build_networks,
-    compose_path,
 )
+from app.services.environment.topology_service import TopologyService
 
 router = APIRouter(prefix="/api", tags=["topology"])
+
+
+def get_topology_service() -> TopologyService:
+    """Dependency: the topology service (it opens its own sessions and Docker reader lazily)."""
+    return TopologyService()
+
 
 # Re-export the typed models so callers can import them from this module.
 __all__ = ["HostView", "NetworkView", "TopologyResponse", "router"]
@@ -109,11 +103,15 @@ def _resolve_campaign_name_from_db(campaign: str, db: Session) -> str | None:
 def get_topology(
     campaign: str = Path(..., description="Curated campaign slug"),
     db: Session = Depends(get_db),
+    service: TopologyService = Depends(get_topology_service),
 ) -> TopologyResponse:
-    """Return the contained lab topology + a Mermaid diagram for the case.
+    """Return the lab topology of the campaign's latest Run + a Mermaid diagram.
 
-    Read-only and side-effect free: built from the containment static map and
-    the compose file, with no Docker or network calls. The campaign's attack flow +
+    Read-only: the hosts and networks come from the latest Run (``run_targets`` and the
+    network leases) and, when the Docker Engine can be read, from a fresh live snapshot.
+    When it cannot be read the planned hosts are shown with ``verification="unverifiable"``
+    and ``isolated=false``. A campaign with no Run shows only the attackers
+    (``not_applicable``). The campaign's attack flow +
     Abilities are resolved **from the database** (Req. 1.1, 3.5, 4.1); the
     runtime never reads data files from disk,
     so a campaign with no persisted attack flow/Abilities is a 404 (Req. 4.1, 4.2).
@@ -125,14 +123,4 @@ def get_topology(
             detail=f"Unknown campaign: {campaign!r}.",
         )
 
-    hosts = build_hosts()
-    networks = build_networks()
-    return TopologyResponse(
-        campaign_id=campaign,
-        name=name,
-        isolated=True,
-        hosts=hosts,
-        networks=networks,
-        mermaid=build_mermaid(hosts, networks),
-        compose_file=compose_path(),
-    )
+    return service.resolve(campaign, name).topology

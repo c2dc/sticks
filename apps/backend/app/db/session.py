@@ -2,7 +2,7 @@
 
 The project standardizes on **PostgreSQL** (default ``database_url`` points at
 the containerized Postgres on ``localhost:5432``, env var
-``PIPELINE_UI_DATABASE_URL``). The SQLite branch below is retained only so the
+``STICKS_DATABASE_URL``). The SQLite branch below is retained only so the
 backend's unit tests can run against an ephemeral SQLite file — it is not a
 second product database.
 

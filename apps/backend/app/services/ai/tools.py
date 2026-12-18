@@ -218,6 +218,11 @@ def tool_atomic_lookup(
         # Path_Argument); similarity hits only expose the detected names.
         if suggestion.exact:
             input_arguments = with_path_argument(command, suggestion.input_arguments)
+            if suggestion.source == "agent_generated":
+                # A created command stores no argument metadata: show the names
+                # its ``#{name}`` placeholders need.
+                for name in detect_argument_names(command):
+                    input_arguments.setdefault(name, None)
         else:
             input_arguments = dict.fromkeys(detect_argument_names(command))
         pool.append(
@@ -235,6 +240,7 @@ def tool_atomic_lookup(
                 "name": suggestion.executor or None,
                 "platform": suggestion.platform or None,
                 "command": command,
+                "source": suggestion.source or None,
             }
         )
     return pool

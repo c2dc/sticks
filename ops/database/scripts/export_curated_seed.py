@@ -21,7 +21,7 @@ Seed JSON is read-only, versioned initial data; runtime storage is the database.
 
 Reads with plain ``SELECT`` statements inside a ``READ ONLY`` transaction. The
 database is never modified. The connection comes from the backend settings
-(``PIPELINE_UI_DATABASE_URL`` / ``.env``); the URL is never printed.
+(``STICKS_DATABASE_URL`` / ``.env``); the URL is never printed.
 
 Supported source schemas, detected automatically:
 

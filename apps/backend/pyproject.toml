@@ -43,6 +43,7 @@ include = ["app*"]
 
 [tool.setuptools.package-data]
 "app.seeds" = ["data/*.json"]
+"app.services.environment" = ["data/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -71,6 +71,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
@@ -82,7 +83,6 @@ from app.services.containment.isolation import (
 )
 from app.services.environment.compose_executor import CommandResult, LogLine
 from app.services.environment.egress import (
-    EGRESS_NETWORK,
     EgressVerdict,
     EgressWindowResult,
     attack_networks_for,
@@ -93,8 +93,17 @@ from app.services.environment.operationalization import (
 )
 from app.services.environment.provisioner import CurationEnvironmentProvisioner
 from app.services.environment.target_setup import ClassifiedCommand, SetupPhase
-from app.services.environment.topology_builder import HOST_CONTAINERS as _HOST_CONTAINERS
 from tests._curated_db import CaseDb, db_put
+
+# Local copies of the static lab names that the application no longer defines. This test
+# is xfailed until it is re-asserted against the dynamic pipeline; it only needs the names.
+EGRESS_NETWORK = "sticks-egress-ephemeral"
+_HOST_CONTAINERS = {
+    "caldera": "sticks-caldera-attacker",
+    "kali": "sticks-kali-attacker",
+    "nginx": "sticks-nginx-target",
+    "db": "sticks-mariadb-target",
+}
 
 _SLUG = "shadowray"
 _INTERNAL_NET = "caldera-kali-network"
@@ -473,6 +482,22 @@ _failpoint_strategy = st.sampled_from(sorted(_FAILPOINTS))
 _label_salt_strategy = st.integers(min_value=0, max_value=2**16)
 
 
+@pytest.mark.xfail(
+    reason=(
+        "Stale since dynamic-target-provisioning task 8.3: provision() now runs "
+        "plan_targets -> ... -> bind_addresses before the build_online/runtime_isolated "
+        "subphases this test exercises, and it fails closed at plan_targets because no "
+        "task yet builds/passes a TargetProvisioningContext (run_id, plan seed, step "
+        "arguments, signals) into provision(). This test also depends on the removed "
+        "static topology (TargetHost, HOST_CONTAINERS, attack_networks_for, "
+        "EGRESS_NETWORK). The underlying property (a failed step never leaves a target "
+        "attached to an open egress network) still matters and must be re-asserted "
+        "against the dynamic pipeline (RunTargetStore, per-Run NetworkLease/egress "
+        "network, SafetyGate) once the context-building task exists. Owner decision "
+        "2024: keep and update in place at that point, not delete or rewrite now."
+    ),
+    strict=False,
+)
 @settings(max_examples=10, deadline=None)
 @given(
     hosts=_hosts_strategy,

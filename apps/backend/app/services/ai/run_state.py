@@ -32,6 +32,24 @@ from sqlalchemy.orm import Session
 
 from app.models.domain import AgentRun
 from app.models.enums import AgentRunStatus
+from app.services.ai.termination import CAUSE_GLOSSARY, TerminationCause, TerminationCode
+
+
+def _cause_dict(
+    code: TerminationCode,
+    *,
+    message: str | None = None,
+    phase: str | None = None,
+    detail_code: str | None = None,
+) -> dict[str, Any]:
+    """Build the JSON stored in ``agent_runs.termination_cause`` (Req. 1.2-1.5, 1.7)."""
+    cause = TerminationCause(
+        code=code,
+        message=message or CAUSE_GLOSSARY[code],
+        phase=phase,
+        detail_code=detail_code,
+    )
+    return cause.model_dump(mode="json")
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +57,7 @@ logger = logging.getLogger(__name__)
 # by the approval routes.
 NODE_TO_PHASE: dict[str, str] = {
     "orchestrate": "orchestration",
+    "intel": "intel",
     "operationalize": "operationalization",
     "flow": "flow",
     "environment": "environment",
@@ -49,6 +68,7 @@ NODE_TO_PHASE: dict[str, str] = {
 # The phase waiting for approval, given the node the graph will run next. The
 # graph pauses AFTER ``operationalize``, ``flow`` and ``environment``.
 _PENDING_PHASE_BY_NEXT_NODE: dict[str, str] = {
+    "operationalize": "intel",
     "flow": "operationalization",
     "environment": "flow",
     "execute": "environment",
@@ -57,6 +77,48 @@ _PENDING_PHASE_BY_NEXT_NODE: dict[str, str] = {
 _TERMINAL = frozenset({AgentRunStatus.COMPLETED, AgentRunStatus.FAILED, AgentRunStatus.ABORTED})
 
 SessionFactory = Callable[[], Session]
+
+# A manifest holding this key is the full Run_Manifest written at Run start; from then
+# on it is append-only (Req. 11.2).
+_MANIFEST_FROZEN_KEY = "llm_profile"
+
+
+def _merge_targets(current: Any, incoming: Any) -> dict[str, Any]:
+    """Merge the ``targets`` section one sub-key at a time.
+
+    The sub-keys are written by different steps (``plan_hash``/``specs``/``networks`` by
+    the provisioner, ``network_plan`` by the network plan audit), so an incoming
+    section replaces only the sub-keys it carries.
+    """
+    merged = dict(current) if isinstance(current, dict) else {}
+    if isinstance(incoming, dict):
+        merged.update(incoming)
+    return merged
+
+
+def merge_manifest(current: dict[str, Any] | None, incoming: dict[str, Any]) -> dict[str, Any]:
+    """Merge ``incoming`` into the stored manifest, honouring the append-only rule.
+
+    Before the full manifest exists (no ``llm_profile``), this is a plain
+    ``{**current, **incoming}``. After it, every field of ``current`` is kept as is and
+    only the ``incoming`` exclusions that are not already present are appended, plus the
+    ``targets`` section, which the environment phase writes after the Run started
+    (sub-key merge, see :func:`_merge_targets`).
+    """
+    base = dict(current or {})
+    if _MANIFEST_FROZEN_KEY not in base:
+        merged = {**base, **incoming}
+        if "targets" in incoming:
+            merged["targets"] = _merge_targets(base.get("targets"), incoming["targets"])
+        return merged
+    known = list(base.get("exclusions") or [])
+    for item in incoming.get("exclusions") or []:
+        if item not in known:
+            known.append(item)
+    base["exclusions"] = known
+    if "targets" in incoming:
+        base["targets"] = _merge_targets(base.get("targets"), incoming["targets"])
+    return base
 
 
 def _utcnow() -> dt.datetime:
@@ -254,6 +316,7 @@ class RunStateStore:
                     )
                     .values(
                         status=AgentRunStatus.ABORTED,
+                        termination_cause=_cause_dict(TerminationCode.ABORTED_BY_RESEARCHER),
                         current_phase=None,
                         final_verdict_success=None,
                         notice_code=None,
@@ -323,6 +386,11 @@ class RunStateStore:
             if run.status in _TERMINAL:
                 return False
             run.status = status
+            run.termination_cause = _cause_dict(
+                TerminationCode.VERDICT_PASSED
+                if status == AgentRunStatus.COMPLETED
+                else TerminationCode.ITERATION_LIMIT_REACHED
+            )
             run.final_verdict_success = verdict_success
             if iterations_used is not None:
                 run.iterations_used = iterations_used
@@ -351,6 +419,12 @@ class RunStateStore:
             if run.status in _TERMINAL:
                 return False
             run.status = AgentRunStatus.FAILED
+            run.termination_cause = _cause_dict(
+                TerminationCode.PHASE_FAILED,
+                message=error or f"phase {phase!r} failed ({code})",
+                phase=phase,
+                detail_code=cause_code or code,
+            )
             run.failure = failure
             run.error = error
             run.final_verdict_success = None
@@ -367,6 +441,80 @@ class RunStateStore:
                 )
         logger.error("Run %s could not be marked failed; it may be left inconsistent.", run_id)
         return False
+
+    def fail_before_start(
+        self,
+        run_id: int,
+        code: TerminationCode,
+        message: str,
+        selection: dict[str, Any] | None,
+        *,
+        phase: str | None = None,
+    ) -> bool:
+        """Fail a run with a named cause (``empty_technique_set``, ``requires_windows_vm``).
+
+        ``selection`` is whatever was resolved before the failure; it is kept on
+        ``agent_runs.manifest`` so the researcher can see why. ``phase`` names the
+        phase that detected the cause (``None`` for a run that never ran a phase).
+        """
+        failure: dict[str, Any] = {"phase": phase, "code": code.value, "cause_code": None}
+
+        def apply(run: AgentRun) -> bool:
+            if run.status in _TERMINAL:
+                return False
+            run.status = AgentRunStatus.FAILED
+            run.termination_cause = _cause_dict(code, message=message, phase=phase)
+            run.failure = failure
+            run.error = message
+            run.final_verdict_success = None
+            run.current_phase = None
+            run.notice_code = None
+            if selection is not None:
+                run.manifest = merge_manifest(run.manifest, selection)
+            return True
+
+        return self._transition(run_id, apply)
+
+    def save_selection(self, run_id: int, selection: dict[str, Any]) -> bool:
+        """Store the platform and the Technique_Set on ``agent_runs.manifest``."""
+
+        def apply(run: AgentRun) -> bool:
+            run.manifest = merge_manifest(run.manifest, selection)
+            return True
+
+        return self._transition(run_id, apply)
+
+    def save_manifest(self, run_id: int, manifest: dict[str, Any]) -> bool:
+        """Store the full Run_Manifest at Run start (Req. 11.1, 11.2).
+
+        The new values are merged over the partial manifest the selection step stored
+        (``{**run.manifest, **manifest}``). Once the manifest is frozen (it carries
+        ``llm_profile``), a later call can only append exclusions.
+        """
+
+        def apply(run: AgentRun) -> bool:
+            run.manifest = merge_manifest(run.manifest, manifest)
+            return True
+
+        return self._transition(run_id, apply)
+
+    def append_exclusions(self, run_id: int, exclusions: list[dict[str, Any]]) -> bool:
+        """Append exclusion reasons to the manifest; nothing else can change (Req. 4.4, 11.2)."""
+
+        def apply(run: AgentRun) -> bool:
+            run.manifest = merge_manifest(run.manifest, {"exclusions": list(exclusions)})
+            return True
+
+        return self._transition(run_id, apply)
+
+    def patch_targets(self, run_id: int, targets: dict[str, Any]) -> bool:
+        """Write sub-keys of ``manifest.targets``; no other manifest key can change."""
+
+        def apply(run: AgentRun) -> bool:
+            run.manifest = merge_manifest(run.manifest, {"targets": dict(targets)})
+            return True
+
+        return self._transition(run_id, apply)
 
     def record_remaining_resources(self, run_id: int, resources: list[str]) -> bool:
         """Record the lab resources a failed teardown left behind.

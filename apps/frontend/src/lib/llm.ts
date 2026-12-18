@@ -9,10 +9,11 @@ export type LlmProfileKind = "openai_compatible" | "ollama_local"
 export type MemoryFit = "fits_gpu" | "fits_ram_only" | "too_large" | "memory_unknown"
 
 export interface LlmProfile {
-  /** `work` or `ollama:<model name>`. */
+  /** `work`, `work:<model id>` (a sibling model on the same gateway) or `ollama:<model name>`. */
   id: string
   kind: LlmProfileKind
   model_id: string
+  /** True for the configured work model (`LLM_SERVER_MODEL_ID`). */
   is_default: boolean
   /** False when a required variable is missing (work profile only). */
   configured: boolean
@@ -23,6 +24,8 @@ export interface LlmProfile {
 export interface LlmProfilesResponse {
   selected_id: string
   local_discovery: "ok" | "ollama_down"
+  /** Whether the gateway's `/v1/models` could be listed for the sibling work profiles. */
+  work_discovery: "ok" | "work_server_unreachable"
   profiles: LlmProfile[]
 }
 

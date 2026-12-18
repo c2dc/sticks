@@ -8,8 +8,8 @@ its bookkeeping plus a pgvector experience memory in the existing PostgreSQL.
 
 Package layout (populated incrementally by later tasks)::
 
-    config.py        SEPINF settings + lazy LangChain client factory
-    llm.py           ChatOpenAI wiring (OpenAI-compatible, SEPINF)
+    config.py        LLM server settings + lazy LangChain client factory
+    llm.py           ChatOpenAI wiring (OpenAI-compatible, LLM server)
     state.py         TypedDict state schema + reducers
     graph.py         build_graph(): StateGraph, nodes, conditional edge, guard
     checkpointer.py  PostgresSaver factory (LangGraph <-> PostgreSQL)

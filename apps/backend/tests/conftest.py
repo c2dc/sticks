@@ -20,7 +20,7 @@ os.environ["STICKS_INGEST_ON_START"] = "0"
 import pytest
 
 # Variables inherited from the developer's shell that must never leak into a test.
-_ISOLATED_PREFIXES = ("PIPELINE_UI_", "OLLAMA_")
+_ISOLATED_PREFIXES = ("STICKS_", "OLLAMA_")
 
 
 @pytest.fixture(autouse=True)
@@ -39,7 +39,7 @@ def _offline_stix_version_catalog():
 
 @pytest.fixture(autouse=True)
 def _isolate_settings_from_developer_environment(monkeypatch: pytest.MonkeyPatch):
-    """Hide inherited ``PIPELINE_UI_*`` / ``OLLAMA_*`` variables and ``.env``.
+    """Hide inherited ``STICKS_*`` / ``OLLAMA_*`` variables and ``.env``.
 
     Each test starts from the code defaults: inherited variables are removed,
     the ``Settings`` ``.env`` file is not read, and the ``get_settings`` cache is

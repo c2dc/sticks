@@ -152,7 +152,7 @@ class ThreatIntelIngestService:
 
     Session-injected; the Experience_Memory is injected so the associative
     affinities share the request-scoped unit of work, and the ChatModel is
-    injectable (defaulting to a lazily-built SEPINF chat model) so the free-text
+    injectable (defaulting to a lazily-built LLM server chat model) so the free-text
     extraction can be doubled in tests. See the module docstring for the full
     contract (Req. 13.1-13.7).
     """
@@ -498,7 +498,7 @@ class ThreatIntelIngestService:
         Prompts the LLM to return a JSON array of
         ``{technique_id, command, executor, platform}`` items and parses its
         response, tolerating a fenced code block or surrounding prose. The LLM is
-        resolved lazily (defaulting to the SEPINF chat model) and is injectable so
+        resolved lazily (defaulting to the LLM server chat model) and is injectable so
         the test can double it (Req. 13.1). A response that yields no parseable
         items returns an empty command list rather than raising — the report was a
         supported format, it simply carried nothing extractable.
@@ -530,7 +530,7 @@ class ThreatIntelIngestService:
         return commands
 
     def _resolve_llm(self) -> ChatModel:
-        """Return the injected LLM, lazily building the SEPINF chat model if absent.
+        """Return the injected LLM, lazily building the LLM server chat model if absent.
 
         Deferred so constructing the service (and importing this module) never
         requires the LangChain dependency or any network; the model is only built

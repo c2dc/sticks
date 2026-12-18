@@ -27,6 +27,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.models.enums import IngestSource
 from app.services.ai.embedder import EMBEDDER_UNAVAILABLE, EmbedderError, OllamaEmbedder
 from app.services.ai.memory import Embedder, ExperienceMemory
@@ -267,9 +268,17 @@ class DockerCatalogSourceRunner:
 
     source = IngestSource.DOCKER_CATALOG
 
-    def __init__(self, *, embedder: Embedder | None = None, fetcher: Any = None) -> None:
+    def __init__(
+        self,
+        *,
+        embedder: Embedder | None = None,
+        fetcher: Any = None,
+        registry_source: Any = None,
+    ) -> None:
         self._embedder = embedder
         self._fetcher = fetcher
+        # Optional registry port source; defaults to a DockerRegistryClient built from settings.
+        self._registry_source = registry_source
 
     def plan(self, session: Session) -> ReconcilePlan:
         from app.models.domain import ImageCatalog
@@ -283,7 +292,7 @@ class DockerCatalogSourceRunner:
                 ImageCatalog.image,
                 ImageCatalog.target_os,
                 ImageCatalog.notes,
-                ImageCatalog.services,
+                ImageCatalog.port_services,
             )
         ).all()
         existing = _meta_keys(session, source=_SOURCE)
@@ -314,12 +323,18 @@ class DockerCatalogSourceRunner:
         # A catalog below the configured floor is incomplete (for example the
         # 200 images of the old search) and is fetched again; upserts only add.
         below_floor = len(rows) < env_int(MIN_IMAGES_ENV, DEFAULT_MIN_IMAGES)
+        missing_enrichment = 0
+        if get_settings().image_port_enrichment_enabled:
+            from app.services.image_port_enrichment_service import PortEnricher
+
+            missing_enrichment = PortEnricher(session).pending_count()
         return ReconcilePlan(
             source=self.source,
             needs_fetch=not rows or interrupted or below_floor,
             missing_embed=missing,
             loaded_count=len(rows),
             embedded_count=len(rows) - missing,
+            missing_enrichment=missing_enrichment,
         )
 
     def run(
@@ -341,8 +356,79 @@ class DockerCatalogSourceRunner:
         else:
             _, errors = service.vectorize_missing(progress)
         session.flush()
+        enriched, enrich_warnings = self._enrich(session)
+        warnings = [*warnings, *enrich_warnings]
+        if enriched:
+            # The embedded text includes ``services``, so changed rows need a new vector.
+            _, more_errors = service.vectorize_missing(progress)
+            errors = [*errors, *more_errors]
+            session.flush()
         guard.raise_if_failed(errors)
         return RunOutcome(skipped=warnings) if warnings else None
+
+    def _enrich(self, session: Session) -> tuple[bool, list[dict[str, str]]]:
+        """Fill the catalog ports (curated map, then registry backfill).
+
+        Returns ``(changed, warnings)``. Never raises: an enrichment problem
+        becomes a warning so a Docker Hub outage cannot fail the source.
+        """
+        settings = get_settings()
+        if not settings.image_port_enrichment_enabled:
+            return False, []
+        changed = False
+        warnings: list[dict[str, str]] = []
+        try:
+            from app.services.docker_registry_client import DockerRegistryClient
+            from app.services.image_port_enrichment_service import PortEnricher
+
+            # Commit the ingest work so a failure below cannot roll it back.
+            session.commit()
+            source = self._registry_source
+            if source is None:
+                source = DockerRegistryClient(
+                    username=settings.docker_hub_username,
+                    token=settings.docker_hub_token,
+                    timeout=float(settings.image_port_enrichment_timeout_seconds),
+                )
+            enricher = PortEnricher(session, source=source, checkpoint=session.commit)
+            if settings.image_port_seed_enabled:
+                from app.services.image_port_enrichment_service import DockerCatalogSeedLoader
+
+                changed = DockerCatalogSeedLoader(session).apply() > 0
+                session.commit()
+            changed = (enricher.apply_curated() > 0) or changed
+            summary = enricher.enrich_from_registry(
+                max_rows=settings.image_port_enrichment_max_per_run
+            )
+            changed = changed or summary.registry_written > 0
+            if summary.rate_limited:
+                reason = "registry rate limited; pending rows resume on the next run"
+                if summary.retry_after is not None:
+                    reason += f" (retry after {summary.retry_after:.0f}s)"
+                warnings.append({"item": "image_port_enrichment", "reason": reason})
+            if summary.registry_unreachable:
+                warnings.append(
+                    {
+                        "item": "image_port_enrichment",
+                        "reason": "registry unreachable; pending rows resume on the next run",
+                    }
+                )
+            session.flush()
+        except Exception as exc:  # noqa: BLE001 -- enrichment never fails the source (Req. 6.4)
+            logger.warning("image port enrichment failed: %s", type(exc).__name__)
+            try:
+                session.rollback()
+            except Exception:  # noqa: BLE001 -- a broken rollback must not fail the source
+                logger.warning("rollback after image port enrichment failure failed")
+            # Rows committed by earlier checkpoints may have changed.
+            changed = True
+            warnings.append(
+                {
+                    "item": "image_port_enrichment",
+                    "reason": f"enrichment failed: {type(exc).__name__}: {str(exc)[:150]}",
+                }
+            )
+        return changed, warnings
 
     def counts(self, session: Session) -> tuple[int, int]:
         from app.models.domain import ImageCatalog
@@ -430,10 +516,10 @@ class AttackFlowSourceRunner:
 
 
 class StixPackagesSourceRunner:
-    """MITRE ATT&CK STIX packages, downloaded in memory and persisted in the database.
+    """MITRE ATT&CK STIX packages, persisted in the database with the original bundle kept.
 
-    Nothing is written to disk: each version is fetched by
-    :meth:`StixService.fetch_bundle` and persisted by
+    Each version is fetched by :meth:`StixService.fetch_bundle_raw`, its original
+    bytes are stored in the bundle store (``STIX_BUNDLE_DIR``) and it is persisted by
     :class:`StixPersistenceService`.
 
     Versions kept ingested (the *desired set*, a union):
@@ -488,6 +574,8 @@ class StixPackagesSourceRunner:
         self._latest_resolved_at = 0.0
         self._index_vectors = index_vectors
         self._requested: set[str] = set()
+        # Versions whose derived content was rebuilt from the kept bundle in this process.
+        self._rederived: set[str] = set()
         self._lock = threading.Lock()
 
     # ---- desired set --------------------------------------------------------
@@ -627,6 +715,25 @@ class StixPackagesSourceRunner:
 
         return StixPackageReadService(session).list_persisted_versions()
 
+    def _incomplete(self, session: Session) -> list[str]:
+        """Persisted versions whose derived software/vulnerability content is absent.
+
+        A package with campaigns but no ``stix_campaign_software`` and no
+        ``stix_vulnerability`` rows was persisted before those tables existed. It is
+        re-derived from its kept bundle (no download). A version already re-derived
+        by this process is considered complete even if the bundle genuinely yields
+        nothing, so a legitimately empty package is not redone every cycle.
+        """
+        from app.services.stix.stix_package_read_service import StixPackageReadService
+
+        with self._lock:
+            done = set(self._rederived)
+        return [
+            version
+            for version in StixPackageReadService(session).list_versions_missing_derived_content()
+            if version not in done
+        ]
+
     # ---- runner contract ----------------------------------------------------
 
     def plan(self, session: Session) -> ReconcilePlan:
@@ -635,9 +742,10 @@ class StixPackagesSourceRunner:
             requested = set(self._requested)
         desired = self._desired(persisted, requested)
         missing = [version for version in desired if version not in persisted]
+        incomplete = self._incomplete(session)
         return ReconcilePlan(
             source=self.source,
-            needs_fetch=bool(missing),
+            needs_fetch=bool(missing or incomplete),
             missing_embed=0,
             loaded_count=len(persisted),
             embedded_count=len(persisted),
@@ -687,6 +795,19 @@ class StixPackagesSourceRunner:
                     if first_failure is None:
                         first_failure = exc
                 progress(len(attempted), len(desired))
+        # Backfill derived content of versions persisted before it existed: from
+        # the kept bundle, no download, no vector re-indexing.
+        for version in self._incomplete(session):
+            try:
+                persistence.rederive_from_stored_bundle(version)
+            except Exception as exc:  # noqa: BLE001 -- isolate this version
+                session.rollback()
+                logger.warning("stix backfill of %s failed: %s", version, type(exc).__name__)
+                if first_failure is None:
+                    first_failure = exc
+            else:
+                with self._lock:
+                    self._rederived.add(version)
         if first_failure is not None:
             raise first_failure
         return None

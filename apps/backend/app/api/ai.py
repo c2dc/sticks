@@ -36,6 +36,7 @@ import datetime as dt
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Path, status
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -112,7 +113,7 @@ class AiRunStartRequest(BaseModel):
     """Body of ``POST /api/campaigns/{campaign}/ai/run`` (Req. 13.1).
 
     ``max_iterations`` is the optional loop guard. When omitted the service
-    resolves the configured default (``SepinfSettings.max_iterations``, default
+    resolves the configured default (``LlmServerSettings.max_iterations``, default
     3); when provided it is clamped by the service to the inclusive ``1..100``
     range.
     """
@@ -932,7 +933,7 @@ _TRANSITION_STATUS = {
     RunTransitionError.INVALID_PHASE: 422,
 }
 
-_APPROVABLE_PHASES = ("operationalization", "flow", "environment")
+_APPROVABLE_PHASES = ("intel", "operationalization", "flow", "environment")
 
 
 def _transition_http_error(exc: RunTransitionError) -> HTTPException:
@@ -1023,7 +1024,7 @@ def get_active_ai_run(
 def approve_ai_phase(
     campaign: str = Path(..., description="Campaign the run belongs to"),
     id: int = Path(..., description="Id of the run"),
-    phase: str = Path(..., description="operationalization, flow or environment"),
+    phase: str = Path(..., description="intel, operationalization, flow or environment"),
     db: Session = Depends(get_db),
 ) -> AiRunResponse:
     """Approve ``phase``; approving twice starts the next round once (409 the second time)."""
@@ -1453,3 +1454,34 @@ def compare_ai_run_with_curation(
         run_id=run.id,
         phases=phases,
     )
+
+
+class LogExportRequest(BaseModel):
+    """Body of the log export (Req. 12.1)."""
+
+    run_ids: list[int] | None = Field(
+        default=None,
+        description="Runs to export; omit or leave empty to export every Run",
+    )
+    include_stix: bool = Field(
+        default=False, description="Include the original STIX bundle files in the zip"
+    )
+
+
+@router.post(
+    "/ai/logs/export",
+    response_class=FileResponse,
+    summary="Export the Log_Bundle zip",
+    responses={200: {"content": {"application/zip": {}}}},
+)
+def export_logs(body: LogExportRequest | None = None) -> FileResponse:
+    """Build the Log_Bundle in the OS temp directory and return it as a zip (Req. 12.1, 12.5).
+
+    The database is read through a read-only session (Req. 12.8).
+    """
+    from app.services.export.log_exporter import LogExporter, read_only_session
+
+    request = body or LogExportRequest()
+    with read_only_session() as session:
+        zip_path = LogExporter(session).build(request.run_ids, include_stix=request.include_stix)
+    return FileResponse(zip_path, media_type="application/zip", filename=zip_path.name)

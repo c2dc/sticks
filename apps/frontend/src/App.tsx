@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react"
 
 import { AppLayout } from "@/components/AppLayout"
+import { DataAnalysisView } from "@/components/DataAnalysisView"
 import { ExecutionWizard } from "@/components/ExecutionWizard"
 import { Landing } from "@/components/Landing"
 import { ThemeProvider, type Theme } from "@/components/theme-provider"
@@ -15,9 +16,10 @@ import {
 
 function App() {
   // Guided flow view state. The reducer in `lib/flow.ts` holds only the current
-  // screen: Landing or the ExecutionWizard. Clicking "Start" goes straight into
-  // the wizard at the input phase — base and campaign selection happen inside the
-  // wizard, not standalone screens.
+  // screen: Landing, the ExecutionWizard or the data analysis area. "Start
+  // campaign" goes straight into the wizard at the input phase — base and
+  // campaign selection happen inside the wizard, not standalone screens. "Data
+  // analysis" opens the analysis area.
   const { state, dispatch } = useAppFlow()
 
   // Theme preference. Local storage is the source of truth so the choice
@@ -72,7 +74,17 @@ function App() {
   function renderView() {
     switch (state.view) {
       case "landing":
-        return <Landing onStart={() => dispatch({ type: "START" })} />
+        return (
+          <Landing
+            onStart={() => dispatch({ type: "START" })}
+            onAnalyze={() => dispatch({ type: "ANALYZE" })}
+          />
+        )
+
+      case "analysis":
+        // Data analysis area: package overview, analytics and emulability
+        // intelligence per STIX version. "Back" returns to the Landing.
+        return <DataAnalysisView onBack={() => dispatch({ type: "BACK" })} />
 
       case "wizard":
         // The wizard conducts all six phases, one screen per phase. It resolves

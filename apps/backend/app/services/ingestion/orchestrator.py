@@ -136,6 +136,7 @@ class ReconcilePlan:
     stored data is known to be incomplete). ``missing_embed`` counts stored
     items without an embedding (vectorize-only work, no download).
     ``missing_rows`` counts rows an embedded seed still has to insert.
+    ``missing_enrichment`` counts catalog rows still waiting for port enrichment.
     """
 
     source: IngestSource
@@ -146,10 +147,17 @@ class ReconcilePlan:
     expected_count: int | None = None
     # Rows an embedded (offline) source still has to write; no network involved.
     missing_rows: int = 0
+    # Catalog rows whose port enrichment is still pending (registry backfill).
+    missing_enrichment: int = 0
 
     @property
     def is_empty(self) -> bool:
-        return not self.needs_fetch and self.missing_embed == 0 and self.missing_rows == 0
+        return (
+            not self.needs_fetch
+            and self.missing_embed == 0
+            and self.missing_rows == 0
+            and self.missing_enrichment == 0
+        )
 
 
 @dataclass(frozen=True)

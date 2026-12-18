@@ -87,14 +87,14 @@ Per-phase inputs, processing and outputs: [`docs/pipeline.md`](docs/pipeline.md)
 ## 🚀 Quick start
 
 > [!NOTE]
-> Needs Docker (with Compose), Node.js 18+ and Python 3.11+. The first start downloads about 100 MB of STIX data
+> Needs Docker (with Compose), Node.js 24+ with pnpm (enable it with `corepack enable`; the version is pinned in `package.json`) and [uv](https://docs.astral.sh/uv/) (it provides the pinned Python, 3.14). The first start downloads about 100 MB of STIX data
 > and builds embeddings with [Ollama](https://ollama.com) (`nomic-embed-text`). The lab image build (Caldera,
 > about 7 GB) happens later, in the first run's `environment` phase.
 
 ```bash
-npm run db:up      # PostgreSQL + pgvector on 127.0.0.1:5432
-npm run setup      # once: backend venv + frontend dependencies
-npm run dev        # migrations, then backend + frontend with hot reload
+cp .env.example .env   # once (Windows: copy .env.example .env); then fill in LLM_SERVER_*
+pnpm bootstrap         # once: backend venv (uv sync) + frontend dependencies (`pnpm setup` alone is a pnpm built-in)
+pnpm dev               # starts PostgreSQL (Docker), applies migrations, runs backend + frontend with hot reload
 ```
 
 | Service | URL |
@@ -105,7 +105,7 @@ npm run dev        # migrations, then backend + frontend with hot reload
 
 On the first start, ingestion runs in the background. Watch it in the UI or at `GET /api/ingestion/status`;
 when every source is `ready`, setup is done. You also need a language model: the work profile
-(`SEPINF_*` in `.env`) or a local Ollama model. Details in [`docs/operations.md`](docs/operations.md).
+(`LLM_SERVER_*` in `.env`) or a local Ollama model. Details in [`docs/operations.md`](docs/operations.md).
 
 > [!WARNING]
 > Do not edit backend files during a run. `uvicorn --reload` restarts the backend and kills the run in progress.
@@ -142,7 +142,7 @@ Containment is non-negotiable. Adversary commands never run on the host and neve
 ├── ops/
 │   ├── docker/      # Contained lab: Caldera, Kali attacker, nginx and MariaDB targets, PostgreSQL
 │   └── database/    # Platform-agnostic database scripts
-├── scripts/         # Cross-platform dev, setup and migrate runners (Node)
+├── scripts/         # Cross-platform dev, bootstrap and migrate runners (Node)
 └── docs/            # Documentation
 ```
 

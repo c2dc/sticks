@@ -10,12 +10,13 @@ Run from the repository root. Only PostgreSQL runs in a container. Backend and f
 
 | Command | Does |
 |---------|------|
-| `npm run db:up` | Starts only the `postgres` container |
-| `npm run setup` | One time: backend venv and frontend dependencies |
-| `npm run db:migrate` | Applies the Alembic migrations |
-| `npm run dev` | Migrations, then backend (uvicorn `--reload`, `:8010`) and frontend (Vite, `:8000`) |
-| `npm run dev:backend` / `dev:frontend` | Same, one side only |
-| `npm run dev:containers` | Optional: backend and frontend as containers. Not the default |
+| `pnpm db:up` | Starts only the `postgres` container |
+| `pnpm bootstrap` | One time: backend venv (`uv sync --all-extras`, needs [uv](https://docs.astral.sh/uv/)) and frontend dependencies. Use `pnpm bootstrap`: bare `pnpm setup` is a pnpm built-in that configures pnpm itself |
+| `pnpm db:migrate` | Applies the Alembic migrations |
+| `pnpm dev` | Starts the `postgres` container itself (`docker compose up -d --wait postgres`, needs Docker running), applies the migrations, then runs backend (uvicorn `--reload`, `:8010`) and frontend (Vite, `:8000`). Ctrl+C stops backend and frontend; Postgres keeps running |
+| `pnpm dev:backend` / `pnpm dev:frontend` | Same, one side only |
+| `pnpm dev:stop` | Stops leftover dev processes of this repository on ports 8000/8010 |
+| `pnpm dev:containers` | Optional: backend and frontend as containers. Not the default |
 
 > [!WARNING]
 > `uvicorn --reload` restarts the backend on any change under `apps/backend/app`, which kills a run in progress.
@@ -26,11 +27,11 @@ Run from the repository root. Only PostgreSQL runs in a container. Backend and f
 
 ## 🔧 Configuration
 
-Set in the root `.env` (never committed). The backend also reads the process environment.
+Copy [`.env.example`](../.env.example) to `.env` at the repository root and edit it (`.env` is never committed). The backend also reads the process environment.
 
 | Variable | Purpose | Default |
 |----------|---------|---------|
-| `SEPINF_BASE_URL`, `SEPINF_MODEL_ID`, `SEPINF_API_KEY` | Work language model (OpenAI-compatible). Needs the work VPN | none |
+| `LLM_SERVER_BASE_URL`, `LLM_SERVER_MODEL_ID`, `LLM_SERVER_API_KEY` | Work language model (OpenAI-compatible). Needs the work VPN | none |
 | `OLLAMA_BASE_URL` | Ollama, for local models and embeddings | `http://127.0.0.1:11434` |
 | `OLLAMA_EMBED_MODEL` | Embedding model | `nomic-embed-text` |
 | `AI_EMBEDDING_DIM` | Width of `experience_memory.embedding`. Must match the model | `768` |
@@ -91,7 +92,7 @@ The agents use one language model, the **selected profile**. Profiles are discov
 
 | Profile | Built from |
 |---------|-----------|
-| **Work** (default) | `SEPINF_*` variables. Needs the VPN |
+| **Work** (default) | `LLM_SERVER_*` variables. Needs the VPN |
 | **Local** | One per text-generation model listed by `GET {OLLAMA_BASE_URL}/api/tags`. If Ollama does not answer in 2 s, only the work profile is offered |
 
 `PUT /api/llm/selection` stores the choice in `preferences.llm_profile_id`. The API key stays in the environment. It is never stored, returned or logged.
@@ -116,7 +117,7 @@ A local model fits when its size times 1.2 is at most the free GPU memory (read 
 
 ## 🗃️ Migrations and backups
 
-`npm run dev` and `npm run db:migrate` apply Alembic migrations. Back up before pulling a change that adds one:
+`pnpm dev` and `pnpm db:migrate` apply Alembic migrations. Back up before pulling a change that adds one:
 
 ```bash
 docker exec sticks-postgres pg_dump -U pipeline_ui -Fc pipeline_ui > sticks-backup.dump          # backup, write it outside the repo
@@ -124,7 +125,7 @@ docker exec -i sticks-postgres pg_restore -U pipeline_ui --clean --if-exists -d 
 ```
 
 - Finish running agent executions first. LangGraph checkpoints are not migrated, so a run started before an upgrade cannot resume after it.
-- Roll back one migration with `alembic downgrade <revision>` from `apps/backend`, with `PIPELINE_UI_DATABASE_URL` set.
+- Roll back one migration with `alembic downgrade <revision>` from `apps/backend`, with `STICKS_DATABASE_URL` set.
 - The phase-name migration `b0c1d2e3f4a5` renamed `stage_*` tables to `phase_*` and the phase number column to a phase name. If a downgrade stops because a value has no numbered equivalent (for example `evaluation`), restore the dump.
 
 ---
@@ -138,16 +139,16 @@ python -m ruff check .
 python -m ruff format --check .
 
 # Frontend, from apps/frontend
-npm run lint:eslint    # ESLint 9
-npm run lint           # tsc --noEmit
-npm run test           # vitest
+pnpm run lint:eslint   # ESLint 9
+pnpm run lint          # tsc --noEmit
+pnpm run test          # vitest
 ```
 
 - The repository keeps **10 tests** on purpose (8 backend, mostly Hypothesis with 10 examples, and 2 frontend). New tests need the owner's approval. See `.kiro/steering/`.
 - Suppressions need a reason: `# noqa: BLE001 -- <reason>` or `// eslint-disable-next-line <rule> -- <reason>`.
 - mypy is not used. There is no CI and no pre-commit hook, so run the checks by hand.
 - `ops/` holds the vendored Caldera and is never linted.
-- After changing frontend dependencies, update both `package-lock.json` files (root and `apps/frontend`).
+- After changing frontend dependencies, update `pnpm-lock.yaml` (the only lockfile, at the repository root; `pnpm install` rewrites it).
 
 ---
 

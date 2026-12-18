@@ -1,0 +1,7 @@
+packages:
+  - apps/frontend
+
+# esbuild's postinstall only validates the platform binary; allow it so
+# `pnpm install` does not fail with ERR_PNPM_IGNORED_BUILDS.
+allowBuilds:
+  esbuild: true

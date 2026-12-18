@@ -8,9 +8,9 @@
 # NOTE: docker-compose bind-mounts the repository root read-only at /repo and
 #   sets the working directory to /repo/apps/backend (hot reload + Alembic).
 #   The image itself only provides the Python environment + dependencies.
-#   Settings (Caldera URL/key, database) come from PIPELINE_UI_* env vars.
+#   Settings (Caldera URL/key, database) come from STICKS_* env vars.
 
-FROM python:3.11-slim
+FROM python:3.14-slim
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \

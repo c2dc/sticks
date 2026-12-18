@@ -19,7 +19,7 @@ from typing import Any, Literal
 import httpx
 from pydantic import BaseModel
 
-from app.services.ai.config import get_sepinf_settings
+from app.services.ai.config import get_llm_server_settings
 from app.services.ai.embedder import OllamaEmbedderSettings
 from app.services.ai.hardware import (
     MEMORY_HEADROOM_FACTOR,
@@ -139,7 +139,7 @@ def _check_reachability(client: httpx.Client, profile: LlmProfile) -> PreflightC
 
 def _check_response(client: httpx.Client, profile: LlmProfile) -> PreflightCheck:
     """Send a one-token chat request and require a 2xx answer."""
-    timeout = get_sepinf_settings().llm_preflight_response_timeout_seconds
+    timeout = get_llm_server_settings().llm_preflight_response_timeout_seconds
     key = read_api_key(profile)
     headers = {"Authorization": f"Bearer {key}"} if key else {}
     payload = {

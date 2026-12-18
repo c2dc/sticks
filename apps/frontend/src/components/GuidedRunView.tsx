@@ -1,4 +1,5 @@
 import { type ReactNode, useEffect, useState } from "react"
+import type { TFunction } from "i18next"
 import { useTranslation } from "react-i18next"
 import {
   CheckCircle2,
@@ -22,7 +23,7 @@ import { Button } from "@/components/ui/button"
 import { campaignDisplayName } from "@/lib/campaign"
 import { reasonCodeFrom } from "@/lib/llm"
 import { cn } from "@/lib/utils"
-import { aiRunReasonFrom, type AiRun } from "@/lib/ai"
+import { aiRunReasonFrom, type AiRun, type ApprovableAiPhase } from "@/lib/ai"
 import { type UseAiRun } from "@/lib/use-ai-run"
 
 /**
@@ -44,6 +45,10 @@ const TERMINAL_STATUSES = new Set(["completed", "failed", "aborted"])
 
 function isTerminal(run: AiRun): boolean {
   return TERMINAL_STATUSES.has(run.status)
+}
+
+function isApprovablePhase(phase: string | null | undefined): phase is ApprovableAiPhase {
+  return phase === "intel" || phase === "operationalization" || phase === "flow" || phase === "environment"
 }
 
 export function GuidedRunView({
@@ -112,21 +117,22 @@ export function GuidedRunView({
   }
 
   const terminal = isTerminal(run)
-  const pending = run.status === "awaiting_approval" ? run.pending_phase : null
+  const pending: ApprovableAiPhase | null =
+    run.status === "awaiting_approval" && isApprovablePhase(run.pending_phase)
+      ? run.pending_phase
+      : null
   const proposals = run.flow_proposals ?? []
   const currentProposal = proposals.find((proposal) => proposal.current)
   const review = run.operationalization_review
   // The approve action of the current pause, rendered in the shared action row
   // next to "Cancel the run".
   const approveLabels = {
+    intel: t("guided.approveIntel"),
     operationalization: t("guided.approveOperationalization"),
     flow: t("guided.approveFlow"),
     environment: t("guided.approveEnvironment"),
   } as const
-  const approveAction =
-    pending === "operationalization" || pending === "flow" || pending === "environment"
-      ? { phase: pending, label: approveLabels[pending] }
-      : null
+  const approveAction = pending ? { phase: pending, label: approveLabels[pending] } : null
 
   // Final commands that will run, from the operationalization review (the only
   // typed source of resolved commands in `AiRun`).
@@ -156,6 +162,12 @@ export function GuidedRunView({
         </div>
       ) : null}
 
+      {pending === "intel" ? (
+        <PauseTurn line={t("guided.speech.intel", { campaign: displayName })} phase="intel">
+          {null}
+        </PauseTurn>
+      ) : null}
+
       {pending === "operationalization" ? (
         <PauseTurn line={t("guided.speech.operationalization", { campaign: displayName })} phase="operationalization">
           {review ? <OperationalizationApprovalStep review={review} /> : null}
@@ -181,6 +193,7 @@ export function GuidedRunView({
       {pending === "environment" ? (
         <PauseTurn line={t("guided.speech.environment", { campaign: displayName })} phase="environment">
           <EnvironmentApprovalStep
+            campaign={campaignId}
             commands={environmentCommands}
             plannedCoverage={run.coverage?.planned_coverage ?? review?.planned_coverage}
           />
@@ -251,7 +264,7 @@ function startErrorText(
 }
 
 /** Translates the error of an approval or other run action. */
-function actionErrorText(error: unknown, t: (key: string, options?: object) => string): string {
+function actionErrorText(error: unknown, t: TFunction<"pipeline">): string {
   const { reason } = aiRunReasonFrom(error)
   return reason
     ? t(`guided.error.${reason}`, { defaultValue: t("aiRun.startError") })

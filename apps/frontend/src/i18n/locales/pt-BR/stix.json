@@ -1,8 +1,15 @@
 {
   "landing": {
     "title": "Emule campanhas reais de adversário, com segurança",
-    "subtitle": "Do conhecimento de ameaça STIX à emulação contida: escolha uma base, explore campanhas e atores e replique a jornada do adversário em um ambiente isolado.",
-    "cta": "Iniciar campanha"
+    "subtitle": "Execute uma campanha em ambiente isolado ou analise os dados STIX.",
+    "start": {
+      "title": "Iniciar campanha",
+      "description": "Escolha uma base e uma campanha e emule a jornada do adversário."
+    },
+    "analysis": {
+      "title": "Análise de dados",
+      "description": "Veja rankings e quanto de cada versão STIX roda em contêiner."
+    }
   },
   "dashboard": {
     "title": "Inteligência da base",

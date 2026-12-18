@@ -37,13 +37,30 @@ apps/backend/.venv/bin/python ops/database/scripts/export_curated_seed.py \
     --output-dir apps/backend/app/seeds/data
 ```
 
-The connection comes from the backend settings (`PIPELINE_UI_DATABASE_URL` or `.env`). Output is
+The connection comes from the backend settings (`STICKS_DATABASE_URL` or `.env`). Output is
 deterministic (sorted keys, indent 2, LF), so re-runs are byte-identical.
 
 Known corrections applied on export (`KNOWN_CORRECTIONS` in the script): the `outer_space` adversary
 `atomic_ordering` orphan id `6afb1856-6e5a-5f9f-8f8c-rothos` is replaced by
 `a8de43be-fcde-5302-9cfd-rothos` (ordering fixed), and every flow node is pruned to `node_id`, `node_type`, `technique_id`, `technique_name` and `tactic` (the flow content to `campaign_name`, `edges` and `structural_nodes`). The files have only the keys `campaign`, `abilities`, `adversary` and `attack_flow`; `campaign.curated` and `attack_flow.origin` are not exported (the applier sets `curated = true` and `origin = human_curation`). An
 ability of `costaricto` that references `shadowray` is valid: abilities are resolved globally.
+
+## Image catalog ports seed
+
+`ops/database/seeds/image_catalog_ports.json` is a point-in-time snapshot of the port enrichment of
+`image_catalog` (`ports`, `ports_source`, `ports_checked_at`, `enrichment_state`, `services`) for
+every row that was `done` or `unavailable`, sorted by `image` then `target_os`. An `unavailable` row
+has `ports: null`. It is not exhaustive: later `enrich_image_ports` runs keep improving the data.
+
+- A fresh clone gets this coverage for free. The Docker catalog ingest applies the seed to rows that
+  are still `pending` before the curated map and the registry backfill (gated by
+  `STICKS_IMAGE_PORT_SEED_ENABLED`, default true). Rows already enriched locally are never overwritten.
+  The registry backfill is only needed for images the seed does not cover.
+- Regenerate it (read only, no network) from `apps/backend`:
+
+```bash
+uv run python -m app.cli.export_image_port_seed
+```
 
 ## Backup and restore with the seed
 

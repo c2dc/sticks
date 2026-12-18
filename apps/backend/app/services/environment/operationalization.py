@@ -71,10 +71,18 @@ class RequiredService(BaseModel):
             commands (e.g. ``"ssh root login"``, ``"flask on port 5000"``).
         origin_technique: ``technique_id`` of the attack flow technique that
             originated the service, when available.
+        software_identity: Real product name from the intel finding when the
+            service maps to identified software; ``None`` otherwise.
+        software_version: Exact version (or version-range text) from the intel
+            finding; ``None`` when unknown.
+        cve_ids: CVE references of the identified software (empty when none).
     """
 
     description: str
     origin_technique: str | None = None
+    software_identity: str | None = None
+    software_version: str | None = None
+    cve_ids: list[str] = Field(default_factory=list)
 
 
 class EnvironmentParameters(BaseModel):

@@ -42,6 +42,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from app.models.enums import AgentPhase, FlowOrigin, FlowProvenance
+from app.services.ai.dependency_graph import DependencyGraphError, build_dependency_graph
 from app.services.attack_flow.cycles import annotate_flow_cycles
 from app.services.attack_flow.model import (
     AttackFlow,
@@ -152,7 +153,15 @@ class FlowAgent:
         campaign_description: str = "",
         excluded_flow_ids: Sequence[int] = (),
         excluded_hashes: Sequence[str] = (),
+        technique_set: Sequence[str] | None = None,
+        technique_lookup: dict[str, tuple[str | None, str | None]] | None = None,
     ) -> None:
+        # ``technique_set`` is the Run's Technique_Set (AgentState ``technique_set``);
+        # ``None`` falls back to the campaign techniques of the modeling.
+        # ``technique_lookup`` maps ``technique_id -> (name, tactic)`` from the STIX
+        # tables; the name and tactic of every node come from it, never from the LLM.
+        self._technique_set = list(technique_set) if technique_set else None
+        self._technique_lookup = dict(technique_lookup or {})
         # Three-path decision collaborators (all optional, all lazy):
         # * ``flow_retriever`` — a ``FlowRetriever`` (``retrieve`` +
         #   ``corpus_available``); without it the corpus counts as unavailable
@@ -287,7 +296,7 @@ class FlowAgent:
         experience = self._retrieve_experience(campaign, modeling)
         attack_context = self._read_attack_context(campaign)
         references = self._reference_summaries(decision.references)
-        allowed = frozenset(techniques)
+        allowed = frozenset(self._technique_set or techniques)
 
         # First attempt, then at most one repair that re-prompts with the parse
         # error (Requirement 14.3). ``last_cause`` carries the most recent
@@ -330,6 +339,7 @@ class FlowAgent:
                         modeling,
                         campaign=campaign,
                         allowed_techniques=allowed,
+                        references=references,
                         provenance=provenance,
                         warnings=warnings,
                     )
@@ -777,12 +787,11 @@ class FlowAgent:
         """
         system = (
             "You are the attack flow planner (flow phase) for an adversary-emulation pipeline. "
-            "Given the Structural Modeling (ATT&CK techniques and their "
-            "relationships) and optional past experience, produce an ORDERED "
-            "directed acyclic graph of techniques. Respond with ONLY a JSON object "
-            'of the exact shape {"nodes": [{"node_id": str, "technique_id": str, '
-            '"technique_name": str|null, "tactic": str|null}], "edges": '
-            '[{"de": str, "para": str}]}. "de"/"para" reference node_id values. '
+            "Given the technique set, the known relationships between techniques "
+            "and optional reference flows, decide ONLY the order of the steps: produce an "
+            "ORDERED directed acyclic graph. Respond with ONLY a JSON object "
+            'of the exact shape {"nodes": [{"node_id": str, "technique_id": str}], '
+            '"edges": [{"de": str, "para": str}]}. "de"/"para" reference node_id values. '
             "Do not include any prose, explanation or markdown fences."
         )
         user = self._build_prompt(
@@ -814,50 +823,27 @@ class FlowAgent:
         *,
         references: list[dict[str, Any]] | None = None,
     ) -> str:
-        """Render the user prompt from the modeling + retrieved experience."""
-        techniques = [
-            {
-                "node_id": t.node_id or t.technique_id,
-                "technique_id": t.technique_id,
-                "technique_name": t.technique_name,
-                "tactic": t.tactic,
-            }
-            for t in modeling.techniques
-        ]
+        """Render the user prompt: Technique_Set, relationships and reference flows only.
+
+        The experience, the ATT&CK context, the command index and the technique
+        names are not sent (Requirements 6.1, 6.2); ``experience`` and
+        ``attack_context`` stay in the signature for the audit trace only.
+        """
+        allowed = self._technique_set or self._campaign_techniques(modeling)
         relationships = [{"source": r.source, "target": r.target} for r in modeling.relationships]
         lines = [
             f"Campaign: {campaign}",
-            "Structural Modeling techniques (input phase):",
-            json.dumps(techniques, ensure_ascii=False),
-            "Structural Modeling relationships (input phase):",
+            "Technique set (use ONLY these technique ids in the nodes, each at most once):",
+            json.dumps(list(allowed), ensure_ascii=False),
+            "Known relationships between techniques:",
             json.dumps(relationships, ensure_ascii=False),
         ]
-        index = self._command_index()
-        if index is not None:
-            lines.append("Campaign techniques that have a command (operationalization):")
-            lines.append(json.dumps(sorted(index[0]), ensure_ascii=False))
-        allowed = self._campaign_techniques(modeling)
-        if allowed:
-            lines.append(
-                "Use ONLY these campaign technique ids in the nodes: "
-                + json.dumps(allowed, ensure_ascii=False)
-            )
         if references:
             lines.append("Documented reference flows (adapt their ordering to this campaign):")
             lines.append(json.dumps(references, ensure_ascii=False))
-        if experience:
-            snippets = [
-                {"content": hit.get("content"), "outcome": hit.get("outcome")} for hit in experience
-            ]
-            lines.append("Relevant experience from OTHER campaigns:")
-            lines.append(json.dumps(snippets, ensure_ascii=False))
-        if attack_context and attack_context.get("attack"):
-            lines.append("ATT&CK/STIX context (read-only):")
-            lines.append(json.dumps(attack_context["attack"], ensure_ascii=False))
         lines.append(
-            "Produce the ordered technique attack flow as the JSON object described. "
-            "Prefer the modeling's techniques and relationships; refine ordering "
-            "and fill gaps using the experience and ATT&CK context."
+            "Produce the ordered attack flow as the JSON object described. "
+            "Prefer the known relationships and the reference flows for the order."
         )
         return "\n".join(lines)
 
@@ -916,6 +902,7 @@ class FlowAgent:
         *,
         campaign: str = "",
         allowed_techniques: frozenset[str] = frozenset(),
+        references: list[dict[str, Any]] | None = None,
         provenance: dict | None = None,
         warnings: list[str] | None = None,
     ) -> dict:
@@ -929,60 +916,45 @@ class FlowAgent:
         a curated attack flow. Raises :class:`_FlowParseError` on structurally invalid
         node/edge entries.
         """
-        raw_nodes = graph["nodes"]
-        raw_edges = graph["edges"]
+        # The Dependency_Graph validates ids, labels the edge origins and orders the
+        # nodes. An invalid graph feeds the single repair pass (Requirement 5.3).
+        try:
+            dependency = build_dependency_graph(
+                graph, modeling, references, allowed_techniques or None
+            )
+        except DependencyGraphError as exc:
+            raise _FlowParseError(str(exc)) from exc
 
+        modeling_names = {
+            t.technique_id: (t.technique_name, t.tactic)
+            for t in modeling.techniques
+            if t.technique_id
+        }
         structural_nodes: list[dict[str, Any]] = []
-        node_ids: set[str] = set()
-        for entry in raw_nodes:
-            if not isinstance(entry, dict):
-                raise _FlowParseError("each node must be an object")
-            node_id = entry.get("node_id") or entry.get("technique_id")
-            if not isinstance(node_id, str) or not node_id.strip():
-                raise _FlowParseError("each node must carry a non-empty 'node_id'")
-            node_id = node_id.strip()
-            technique = entry.get("technique_id")
-            if (
-                allowed_techniques
-                and isinstance(technique, str)
-                and technique not in allowed_techniques
-            ):
-                raise _FlowParseError(
-                    f"technique {technique!r} is not one of the campaign techniques"
-                )
-            if node_id in node_ids:
-                raise _FlowParseError(f"duplicate node_id {node_id!r}")
-            node_ids.add(node_id)
+        for dep_node in dependency.nodes:
+            name, tactic = self._technique_lookup.get(
+                dep_node.technique_id, modeling_names.get(dep_node.technique_id, (None, None))
+            )
             structural_nodes.append(
                 {
-                    "node_id": node_id,
-                    "technique_id": entry.get("technique_id"),
-                    "technique_name": entry.get("technique_name"),
-                    "tactic": entry.get("tactic"),
+                    "node_id": dep_node.step_id,
+                    "technique_id": dep_node.technique_id,
+                    "technique_name": name,
+                    "tactic": tactic,
                     "parent_nodes": [],
                     "child_nodes": [],
                 }
             )
 
         node_by_id = {n["node_id"]: n for n in structural_nodes}
-        edges: list[dict[str, str]] = []
-        seen_edges: set[tuple[str, str]] = set()
-        for entry in raw_edges:
-            if not isinstance(entry, dict):
-                raise _FlowParseError("each edge must be an object")
-            src = entry.get("de") or entry.get("source") or entry.get("from")
-            dst = entry.get("para") or entry.get("target") or entry.get("to")
-            if not isinstance(src, str) or not isinstance(dst, str):
-                raise _FlowParseError("each edge must have string 'de'/'para'")
-            src, dst = src.strip(), dst.strip()
-            if src not in node_by_id or dst not in node_by_id:
-                raise _FlowParseError(f"edge {src!r}->{dst!r} references an unknown node_id")
-            if (src, dst) in seen_edges:
-                continue
-            seen_edges.add((src, dst))
-            edges.append({"de": src, "para": dst})
-            node_by_id[src]["child_nodes"].append(dst)
-            node_by_id[dst]["parent_nodes"].append(src)
+        # Back edges stay in the flow (annotated as ``back_edges``) but are recorded
+        # separately in ``removed_edges`` of the Dependency_Graph.
+        for edge in [*dependency.edges, *dependency.removed_edges]:
+            node_by_id[edge.source]["child_nodes"].append(edge.target)
+            node_by_id[edge.target]["parent_nodes"].append(edge.source)
+        edge_origin = {
+            (e.source, e.target): e.origin for e in [*dependency.edges, *dependency.removed_edges]
+        }
 
         # Post-LLM validation: analyze cycles instead of rejecting the graph.
         # Back edges are kept in the flow (``back_edges``) but excluded from the
@@ -1020,7 +992,16 @@ class FlowAgent:
                 f"{flow.back_edges} are excluded from execution"
             )
         reverse_ids = {oid: nid for nid, oid in object_ids.items()}
-        return self._flow_content(flow, node_ids=reverse_ids)
+        content = self._flow_content(flow, node_ids=reverse_ids)
+        # Dependency_Graph keys of the payload: the origin of each edge and the
+        # edges removed because they closed a cycle (Requirements 5.3, 5.4).
+        for edge in content["arestas"]:
+            edge["origin"] = edge_origin.get((edge["de"], edge["para"]), "agent_inferred")
+        content["removed_edges"] = [
+            {"de": e.source, "para": e.target, "origin": e.origin}
+            for e in dependency.removed_edges
+        ]
+        return content
 
     @staticmethod
     def _object_id(campaign: str, node_id: str) -> str:
@@ -1393,9 +1374,35 @@ def _command_ref_resolver_for_session(
 
 
 def node(state: AgentState, *, session: Any = None) -> dict:
-    """LangGraph Flow phase node: produce the AI attack flow and write ``artifacts.flow``.
+    """LangGraph Flow phase node. Writes the Phase_Log of the attempt, also when it fails."""
+    from app.services.ai.phase_log import begin_phase_log, finish_phase_log
 
-    Builds an :class:`FlowAgent` with a lazily-resolved SEPINF chat model
+    resolved_session = session if session is not None else state.get("_session")
+    recorder = begin_phase_log(state, "flow", resolved_session)
+    sink: list[dict] = []
+    failure: BaseException | None = None
+    delta: dict | None = None
+    try:
+        delta = _run_node(state, session, sink)
+        return delta
+    except BaseException as exc:
+        failure = exc
+        raise
+    finally:
+        finish_phase_log(
+            recorder,
+            failed=failure is not None,
+            traces=sink,
+            output=((delta or {}).get("artifacts") or {}).get("flow"),
+            exc=failure,
+            session=resolved_session,
+        )
+
+
+def _run_node(state: AgentState, session: Any, sink: list[dict]) -> dict:
+    """Produce the AI attack flow and write ``artifacts.flow``.
+
+    Builds an :class:`FlowAgent` with a lazily-resolved LLM server chat model
     (:func:`app.services.ai.llm.make_chat_model`) and the RAG
     :class:`~app.services.ai.memory.ExperienceMemory` when one was seeded on the
     state, reads the Structural Modeling (input phase) via
@@ -1465,8 +1472,8 @@ def node(state: AgentState, *, session: Any = None) -> dict:
     # AgentTrace at the LLM call site; we stamp the current iteration and return it
     # under the append-only ``traces`` channel (design §A). The
     # ``Annotated[list[dict], add]`` reducer merges it. The sink is passed through
-    # the constructor (not ``generate``) so the seam signature is unchanged.
-    sink: list[dict] = []
+    # the constructor (not ``generate``) so the seam signature is unchanged. The
+    # ``node`` wrapper owns the list so a failed phase still logs what it collected.
 
     # Three-path decision collaborators, bound to the request-scoped session.
     profile = _campaign_profile(resolved_session, state.get("campaign_id", ""))
@@ -1486,6 +1493,12 @@ def node(state: AgentState, *, session: Any = None) -> dict:
         campaign_description=profile["description"],
         excluded_flow_ids=state.get("excluded_flow_ids") or (),
         excluded_hashes=state.get("excluded_hashes") or (),
+        # ``technique_set`` is written by the Run start; a missing key keeps the
+        # previous behavior (campaign techniques of the modeling).
+        technique_set=state.get("technique_set") or None,
+        technique_lookup={
+            t.technique_id: (t.technique_name, t.tactic) for t in profile["techniques"]
+        },
     )
 
     modeling = _modeling_from_state(state)

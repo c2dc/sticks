@@ -111,7 +111,12 @@ class ContainerEmulabilityService:
         is the caller's, so the derivation shares the caller's unit of work.
         """
         techniques = self._collect_techniques(campaign_id)
-        classification = self._load_classification(techniques)
+        package_id = self._resolve_package_id(campaign_id)
+        if package_id is not None and techniques:
+            from app.services.technique_emulability_classifier import ensure_classified
+
+            ensure_classified(self._session, package_id, techniques)
+        classification = self._load_classification(techniques, package_id)
 
         # A technique blocks unless it is explicitly classified container or
         # dispensable; an unclassified technique blocks (cannot be proven
@@ -122,7 +127,9 @@ class ContainerEmulabilityService:
             for technique_id in techniques
             if classification.get(technique_id) not in _NON_BLOCKING_KINDS
         )
-        container_emulable = not blocking
+        # Safest choice for a campaign with zero techniques: never a vacuous
+        # "emulable" verdict. It is stored as not emulable with no blocking ids.
+        container_emulable = bool(techniques) and not blocking
 
         row = self._persist_emulability(campaign_id, container_emulable, blocking)
 
@@ -202,18 +209,35 @@ class ContainerEmulabilityService:
             cleaned = self._clean(technique_id)
             if cleaned:
                 techniques.add(cleaned)
-        return sorted(techniques)
+        if techniques:
+            return sorted(techniques)
 
-    def _load_classification(self, techniques: list[str]) -> dict[str, TechniqueEmulabilityKind]:
+        # No Ability rows (a STIX campaign before any Run): fall back to the
+        # techniques of the STIX campaign matched by curated_slug or stix_id
+        # (latest package first), the same matching the platform resolver uses.
+        from app.services.ai.campaign_platform import _campaign_technique_ids
+
+        stix_ids, _package = _campaign_technique_ids(self._session, campaign_id)
+        return sorted({cleaned for tid in stix_ids if (cleaned := self._clean(tid))})
+
+    def _resolve_package_id(self, campaign_id: str) -> int | None:
+        """Id of the STIX package of the campaign (``None`` when it has none)."""
+        from app.services.technique_emulability_classifier import resolve_campaign_package_id
+
+        return resolve_campaign_package_id(self._session, campaign_id)
+
+    def _load_classification(
+        self, techniques: list[str], package_id: int | None
+    ) -> dict[str, TechniqueEmulabilityKind]:
         """Map each collected technique id to its ``TechniqueEmulability`` kind.
 
-        Reads the :class:`TechniqueEmulability` rows for exactly the campaign's
-        technique ids (a single ``IN`` query). Technique ids with no row are
+        Reads the :class:`TechniqueEmulability` rows of the campaign's package for exactly
+        the campaign's technique ids (a single ``IN`` query). Technique ids with no row are
         simply absent from the returned mapping, so :meth:`derive` treats them as
         blocking (unclassified cannot be proven emulable — Req. 6.2). Returns an
         empty mapping when the campaign has no techniques.
         """
-        if not techniques:
+        if not techniques or package_id is None:
             return {}
 
         from app.models.domain import TechniqueEmulability as TechniqueEmulabilityRow
@@ -221,7 +245,8 @@ class ContainerEmulabilityService:
         rows = (
             self._session.execute(
                 select(TechniqueEmulabilityRow).where(
-                    TechniqueEmulabilityRow.technique_id.in_(techniques)
+                    TechniqueEmulabilityRow.package_id == package_id,
+                    TechniqueEmulabilityRow.technique_id.in_(techniques),
                 )
             )
             .scalars()

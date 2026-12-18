@@ -59,14 +59,14 @@ The environment uses multiple Docker containers connected through static network
 │           ├── kali/       # Kali attacker container
 │           └── nginx/      # Target web server container
 │
-├── scripts/                # Cross-platform dev/setup/migrate runners
+├── scripts/                # Cross-platform dev/bootstrap/migrate runners
 └── docs/                   # Project documentation
 ```
 ---
 
 # Configuration
 
-The backend reads its settings from `PIPELINE_UI_*` environment variables (see `apps/backend/README.md`). The Caldera URL and API key default to `http://localhost:8888` / `ADMIN123` for the native backend (Caldera is published on `127.0.0.1:8888`). The containerized backend (`containers` profile) joins `caldera-mgmt-network` and reaches Caldera at `http://caldera-c2:8888`. Both can be overridden with `PIPELINE_UI_CALDERA_URL` and `PIPELINE_UI_CALDERA_KEY`. Runtime data lives in the database; the curated cases are loaded once from the versioned read-only seeds in `apps/backend/app/seeds/data`.
+The backend reads its settings from `STICKS_*` environment variables (see `apps/backend/README.md`), all from the single repository-root `.env`. The Caldera URL and API key default to `http://localhost:8888` / `ADMIN123` for the native backend (Caldera is published on `127.0.0.1:8888`). The containerized backend (`containers` profile) joins `caldera-mgmt-network` and reaches Caldera at `http://caldera-c2:8888`. Both can be overridden with `STICKS_CALDERA_URL` and `STICKS_CALDERA_KEY`. Runtime data lives in the database; the curated cases are loaded once from the versioned read-only seeds in `apps/backend/app/seeds/data`.
 
 ---
 
@@ -85,7 +85,7 @@ Wait until all containers are built and running.
 
 ## 2. Run the backend
 
-Apply migrations and start the API (`npm run dev` from the repository root, or see `apps/backend/README.md`). Abilities and adversaries are loaded into Caldera by the pipeline from the database.
+Apply migrations and start the API (`pnpm dev` from the repository root, or see `apps/backend/README.md`). Abilities and adversaries are loaded into Caldera by the pipeline from the database.
 
 ---
 
